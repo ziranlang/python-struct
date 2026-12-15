@@ -1,4 +1,5 @@
-#include "py_common.h"
+#include "../bytes/ieee754.h"
+#include "../python/py_common.h"
 #include <zx.h>
 
 static size_t item_size(char code) {
@@ -74,120 +75,6 @@ static void write_u64(uint8_t *dst, uint64_t val, size_t nbytes, int big) {
     size_t shift = big ? (nbytes - 1 - i) * 8 : i * 8;
     dst[i] = (uint8_t)((val >> shift) & 0xffu);
   }
-}
-
-static uint64_t read_u64(const uint8_t *src, size_t nbytes, int big);
-
-static void pack_f32(double x, uint8_t *out, int big) {
-  uint32_t bits = 0;
-  if (isnan(x)) {
-    bits = 0x7fc00000u;
-  } else {
-    uint32_t sign = (x < 0.0 || (x == 0.0 && signbit(x))) ? 1u : 0u;
-    double ax = fabs(x);
-    if (ax == 0.0) {
-      bits = sign << 31;
-    } else if (isinf(ax)) {
-      bits = (sign << 31) | 0x7f800000u;
-    } else {
-      int exp = 0;
-      double m = frexp(ax, &exp);
-      int e = exp + 126;
-      if (e >= 255) {
-        bits = (sign << 31) | 0x7f800000u;
-      } else if (e <= 0) {
-        uint32_t mant = (uint32_t)floor(ldexp(ax, 149) + 0.5);
-        if (mant >= 0x800000u) {
-          bits = (sign << 31) | (1u << 23) | (mant & 0x7fffffu);
-        } else {
-          bits = (sign << 31) | mant;
-        }
-      } else {
-        uint32_t mant = (uint32_t)floor((m * 2.0 - 1.0) * 8388608.0 + 0.5);
-        if (mant >= 0x800000u) {
-          mant = 0;
-          e++;
-        }
-        bits = (e >= 255) ? ((sign << 31) | 0x7f800000u)
-                          : ((sign << 31) | ((uint32_t)e << 23) | (mant & 0x7fffffu));
-      }
-    }
-  }
-  write_u64(out, (uint64_t)bits, 4, big);
-}
-
-static double unpack_f32(const uint8_t *src, int big) {
-  uint32_t bits = (uint32_t)read_u64(src, 4, big);
-  uint32_t sign = (bits >> 31) & 1u;
-  uint32_t e = (bits >> 23) & 0xffu;
-  uint32_t mant = bits & 0x7fffffu;
-  if (e == 0xffu) {
-    return mant ? NAN : (sign ? -INFINITY : INFINITY);
-  }
-  double v = (e == 0) ? ldexp((double)mant, -149)
-                      : ldexp(1.0 + (double)mant / 8388608.0, (int)e - 127);
-  return sign ? -v : v;
-}
-
-static void pack_f64(double x, uint8_t *out, int big) {
-  uint32_t hi = 0, lo = 0;
-  if (isnan(x)) {
-    hi = 0x7ff80000u;
-  } else {
-    uint32_t sign = (x < 0.0 || (x == 0.0 && signbit(x))) ? 1u : 0u;
-    double ax = fabs(x);
-    if (ax == 0.0) {
-      hi = sign << 31;
-    } else if (isinf(ax)) {
-      hi = (sign << 31) | 0x7ff00000u;
-    } else {
-      int exp = 0;
-      double m = frexp(ax, &exp);
-      int e = exp + 1022;
-      if (e >= 2047) {
-        hi = (sign << 31) | 0x7ff00000u;
-      } else if (e <= 0) {
-        double scaled = ldexp(ax, 1074);
-        double hi_d = floor(scaled / 4294967296.0);
-        uint32_t mant_hi = (uint32_t)hi_d;
-        lo = (uint32_t)floor(scaled - hi_d * 4294967296.0 + 0.5);
-        hi = (sign << 31) | (mant_hi & 0xfffffu);
-      } else {
-        double frac = (m * 2.0 - 1.0) * 1048576.0; /* 2^20 */
-        double hi_d = floor(frac);
-        double lo_d = floor((frac - hi_d) * 4294967296.0 + 0.5);
-        uint32_t mant_hi = (uint32_t)hi_d;
-        if (lo_d >= 4294967296.0) {
-          lo_d -= 4294967296.0;
-          mant_hi++;
-          if (mant_hi >= 0x100000u) {
-            mant_hi = 0;
-            e++;
-          }
-        }
-        lo = (uint32_t)lo_d;
-        hi = (e >= 2047) ? ((sign << 31) | 0x7ff00000u)
-                         : ((sign << 31) | ((uint32_t)e << 20) | (mant_hi & 0xfffffu));
-      }
-    }
-  }
-  write_u64(out + (big ? 0 : 4), (uint64_t)hi, 4, big);
-  write_u64(out + (big ? 4 : 0), (uint64_t)lo, 4, big);
-}
-
-static double unpack_f64(const uint8_t *src, int big) {
-  uint32_t hi = (uint32_t)read_u64(src + (big ? 0 : 4), 4, big);
-  uint32_t lo = (uint32_t)read_u64(src + (big ? 4 : 0), 4, big);
-  uint32_t sign = (hi >> 31) & 1u;
-  uint32_t e = (hi >> 20) & 0x7ffu;
-  uint32_t mant_hi = hi & 0xfffffu;
-  if (e == 0x7ffu) {
-    return (mant_hi || lo) ? NAN : (sign ? -INFINITY : INFINITY);
-  }
-  double mant = (double)mant_hi * 4294967296.0 + (double)lo;
-  double v = (e == 0) ? ldexp(mant, -1074)
-                      : ldexp(1.0 + mant / 4503599627370496.0, (int)e - 1023);
-  return sign ? -v : v;
 }
 
 static uint64_t read_u64(const uint8_t *src, size_t nbytes, int big) {
@@ -271,10 +158,10 @@ static zx_value pack_into_buf(const char *fmt, zx_value args, size_t arg_start,
       } else if (code == '?') {
         out[pos++] = zxv_truth(v) ? 1 : 0;
       } else if (code == 'f') {
-        pack_f32(zxv_as_number(v), out + pos, big);
+        ziran_pack_float_ordered(out + pos, zxv_as_number(v), 4, big);
         pos += 4;
       } else if (code == 'd') {
-        pack_f64(zxv_as_number(v), out + pos, big);
+        ziran_pack_float_ordered(out + pos, zxv_as_number(v), 8, big);
         pos += 8;
       } else {
         int64_t iv = (int64_t)zxv_as_number(v);
@@ -331,9 +218,11 @@ static zx_value unpack_from_buf(const char *fmt, const uint8_t *buf, size_t blen
       } else if (code == '?') {
         zxv_set(out, zxv_number((double)idx++), zxv_boolean(buf[pos] != 0));
       } else if (code == 'f') {
-        zxv_set(out, zxv_number((double)idx++), zxv_number(unpack_f32(buf + pos, big)));
+        zxv_set(out, zxv_number((double)idx++),
+                zxv_number(ziran_unpack_float_ordered(buf + pos, 4, big)));
       } else if (code == 'd') {
-        zxv_set(out, zxv_number((double)idx++), zxv_number(unpack_f64(buf + pos, big)));
+        zxv_set(out, zxv_number((double)idx++),
+                zxv_number(ziran_unpack_float_ordered(buf + pos, 8, big)));
       } else {
         uint64_t u = read_u64(buf + pos, sz, big);
         if (code == 'b') {
