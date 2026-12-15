@@ -14,6 +14,7 @@ static size_t item_size(char code) {
     return 1;
   case 'h':
   case 'H':
+  case 'e':
     return 2;
   case 'i':
   case 'I':
@@ -157,12 +158,15 @@ static zx_value pack_into_buf(const char *fmt, zx_value args, size_t arg_start,
         free(src);
       } else if (code == '?') {
         out[pos++] = zxv_truth(v) ? 1 : 0;
-      } else if (code == 'f') {
-        ziran_pack_float_ordered(out + pos, zxv_as_number(v), 4, big);
-        pos += 4;
-      } else if (code == 'd') {
-        ziran_pack_float_ordered(out + pos, zxv_as_number(v), 8, big);
-        pos += 8;
+      } else if (code == 'e' || code == 'f' || code == 'd') {
+        double value = zxv_as_number(v);
+        /* Finite values at the midpoint above the largest binary16 round to
+         * infinity. Python signals overflow instead of storing that result. */
+        if (code == 'e' && isfinite(value) && fabs(value) >= 65520.0) {
+          py_throw("OverflowError", "float too large to pack with e format");
+        }
+        ziran_pack_float_ordered(out + pos, value, (int)sz, big);
+        pos += sz;
       } else {
         int64_t iv = (int64_t)zxv_as_number(v);
         write_u64(out + pos, (uint64_t)iv, sz, big);
@@ -217,12 +221,9 @@ static zx_value unpack_from_buf(const char *fmt, const uint8_t *buf, size_t blen
         zxv_set(out, zxv_number((double)idx++), py_make_bytes(buf + pos, 1));
       } else if (code == '?') {
         zxv_set(out, zxv_number((double)idx++), zxv_boolean(buf[pos] != 0));
-      } else if (code == 'f') {
+      } else if (code == 'e' || code == 'f' || code == 'd') {
         zxv_set(out, zxv_number((double)idx++),
-                zxv_number(ziran_unpack_float_ordered(buf + pos, 4, big)));
-      } else if (code == 'd') {
-        zxv_set(out, zxv_number((double)idx++),
-                zxv_number(ziran_unpack_float_ordered(buf + pos, 8, big)));
+                zxv_number(ziran_unpack_float_ordered(buf + pos, (int)sz, big)));
       } else {
         uint64_t u = read_u64(buf + pos, sz, big);
         if (code == 'b') {
