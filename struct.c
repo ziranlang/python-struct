@@ -1,4 +1,5 @@
 #include "py_common.h"
+#include <zx.h>
 
 static size_t item_size(char code) {
   switch (code) {
@@ -24,7 +25,7 @@ static size_t item_size(char code) {
   case 'd':
     return 8;
   default:
-    py_throw("ValueError", "bad char in struct format");
+    py_throw("error", "bad char in struct format");
   }
 }
 
@@ -60,7 +61,7 @@ static size_t calc_size_cstr(const char *fmt) {
         count = count * 10 + (size_t)(*fmt++ - '0');
       }
       if (!*fmt) {
-        py_throw("ValueError", "repeat count given without format specifier");
+        py_throw("error", "repeat count given without format specifier");
       }
     }
     total += count * item_size(*fmt++);
@@ -219,7 +220,7 @@ static zx_value pack_into_buf(const char *fmt, zx_value args, size_t arg_start,
     char code = *fmt++;
     size_t sz = item_size(code);
     if (pos + count * sz > out_len) {
-      py_throw("ValueError", "buffer too small for pack");
+      py_throw("error", "buffer too small for pack");
     }
     if (code == 'x') {
       memset(out + pos, 0, count);
@@ -228,7 +229,7 @@ static zx_value pack_into_buf(const char *fmt, zx_value args, size_t arg_start,
     }
     if (code == 's' || code == 'p') {
       if (aidx >= argc) {
-        py_throw("ValueError", "pack requires more arguments");
+        py_throw("error", "pack requires more arguments");
       }
       size_t blen = 0;
       uint8_t *src = py_bytes_data(zxv_get(args, zxv_number((double)aidx++)), &blen);
@@ -255,7 +256,7 @@ static zx_value pack_into_buf(const char *fmt, zx_value args, size_t arg_start,
     (void)has_count;
     for (size_t k = 0; k < count; k++) {
       if (aidx >= argc) {
-        py_throw("ValueError", "pack requires more arguments");
+        py_throw("error", "pack requires more arguments");
       }
       zx_value v = zxv_get(args, zxv_number((double)aidx++));
       if (code == 'c') {
@@ -263,7 +264,7 @@ static zx_value pack_into_buf(const char *fmt, zx_value args, size_t arg_start,
         uint8_t *src = py_bytes_data(v, &blen);
         if (blen != 1) {
           free(src);
-          py_throw("ValueError", "char format requires a bytes object of length 1");
+          py_throw("error", "char format requires a bytes object of length 1");
         }
         out[pos++] = src[0];
         free(src);
@@ -304,7 +305,7 @@ static zx_value unpack_from_buf(const char *fmt, const uint8_t *buf, size_t blen
     char code = *fmt++;
     size_t sz = item_size(code);
     if (pos + count * sz > blen) {
-      py_throw("ValueError", "unpack requires a buffer of sufficient size");
+      py_throw("error", "unpack requires a buffer of sufficient size");
     }
     if (code == 'x') {
       pos += count;
@@ -388,7 +389,7 @@ static zx_value py_unpack(zx_value ctx, zx_value args) {
   if (blen != sz) {
     free(buf);
     free(fmt);
-    py_throw("ValueError", "unpack requires a buffer of exact size");
+    py_throw("error", "unpack requires a buffer of exact size");
   }
   zx_value out = unpack_from_buf(fmt, buf, blen);
   free(buf);
@@ -396,38 +397,108 @@ static zx_value py_unpack(zx_value ctx, zx_value args) {
   return out;
 }
 
-static zx_value py_unpack_from(zx_value ctx, zx_value args) {
-  (void)ctx;
-  char *fmt = py_cstr(zxv_get(args, zxv_number(0)), NULL);
-  size_t sz = calc_size_cstr(fmt);
-  size_t blen = 0;
-  uint8_t *buf = py_bytes_data(zxv_get(args, zxv_number(1)), &blen);
-  size_t offset =
-      zxv_length(args) > 2 ? (size_t)zxv_as_number(zxv_get(args, zxv_number(2))) : 0;
-  if (offset + sz > blen) {
-    free(buf);
-    free(fmt);
-    py_throw("ValueError", "unpack_from requires a buffer of sufficient size");
+static size_t buffer_offset(Value v, size_t len, size_t size) {
+  double offset = py_absent(v) ? 0 : zx_number(v);
+  if (offset < 0) {
+    offset += len;
   }
-  zx_value out = unpack_from_buf(fmt, buf + offset, blen - offset);
-  free(buf);
+  if (offset < 0 || offset != floor(offset) || size > len || offset > len - size) {
+    py_throw("error", "record does not fit in buffer");
+  }
+  return (size_t)offset;
+}
+
+static Value py_unpack_from(Value ctx, Value args) {
+  (void)ctx;
+  char *fmt = py_cstr(zx_get(args, 0), NULL);
+  size_t size = calc_size_cstr(fmt), len;
+  uint8_t *data = py_bytes_data(zx_get(args, 1), &len);
+  size_t offset = buffer_offset(zx_get(args, 2), len, size);
+  Value out = unpack_from_buf(fmt, data + offset, size);
   free(fmt);
+  free(data);
   return out;
 }
 
-static zx_value struct_obj_pack(zx_value self, zx_value args) {
+static Value py_pack_into(Value ctx, Value args) {
+  (void)ctx;
+  char *fmt = py_cstr(zx_get(args, 0), NULL);
+  size_t size = calc_size_cstr(fmt);
+  Value target = zx_get(args, 1);
+  int view = zx_truth(zx_get(target, "$buffer"));
+  if (view && zx_number(zx_get(target, "$stride")) != 1) {
+    py_throw("BufferError", "expected a contiguous buffer");
+  }
+  size_t len = view ? (size_t)zx_number(zx_method(target, "__len__"))
+                    : (size_t)zx_length(target);
+  size_t offset = buffer_offset(zx_get(args, 2), len, size);
+  uint8_t *data = calloc(size ? size : 1, 1);
+  pack_into_buf(fmt, args, 3, data, size);
+  for (size_t i = 0; i < size; i++) {
+    if (view) {
+      zx_method(target, "__setitem__", offset + i, data[i]);
+    } else {
+      zx_set(target, offset + i, data[i]);
+    }
+  }
+  free(fmt);
+  free(data);
+  return zx_null();
+}
+
+static Value py_iter_unpack(Value ctx, Value args) {
+  (void)ctx;
+  char *fmt = py_cstr(zx_get(args, 0), NULL);
+  size_t size = calc_size_cstr(fmt), len;
+  uint8_t *data = py_bytes_data(zx_get(args, 1), &len);
+  if (!size || len % size) {
+    free(fmt);
+    free(data);
+    py_throw("error", "iter_unpack requires a nonzero record size dividing the buffer");
+  }
+  Value result = zx_array();
+  for (size_t i = 0; i < len; i += size) {
+    zx_set(result, i / size, unpack_from_buf(fmt, data + i, size));
+  }
+  free(fmt);
+  free(data);
+  return result;
+}
+
+static Value struct_error(Value ctx, Value args) {
+  (void)ctx;
+  return zx_props("kind", "error", "message", zx_get(args, 0), "args",
+                  py_tuple_from_array(args));
+}
+
+static zx_value prepend_format(zx_value self, zx_value args) {
   zx_value full = zxv_array();
   zxv_set(full, zxv_number(0), zxv_get(self, zxv_string("format")));
   size_t len = (size_t)zxv_length(args);
   for (size_t i = 0; i < len; i++) {
     zxv_set(full, zxv_number((double)(i + 1)), zxv_get(args, zxv_number((double)i)));
   }
-  return py_pack(zxv_undefined(), full);
+  return full;
 }
 
-static zx_value struct_obj_unpack(zx_value self, zx_value args) {
-  return py_unpack(zxv_undefined(), zxv_list(zxv_get(self, zxv_string("format")),
-                                             zxv_get(args, zxv_number(0))));
+static Value struct_obj_pack(Value self, Value args) {
+  return py_pack(zx_undefined(), prepend_format(self, args));
+}
+
+static Value struct_obj_unpack(Value self, Value args) {
+  return py_unpack(zx_undefined(), prepend_format(self, args));
+}
+
+static Value struct_obj_pack_into(Value self, Value args) {
+  return py_pack_into(zx_undefined(), prepend_format(self, args));
+}
+
+static Value struct_obj_unpack_from(Value self, Value args) {
+  return py_unpack_from(zx_undefined(), prepend_format(self, args));
+}
+
+static Value struct_obj_iter_unpack(Value self, Value args) {
+  return py_iter_unpack(zx_undefined(), prepend_format(self, args));
 }
 
 static zx_value struct_ctor(zx_value ctx, zx_value args) {
@@ -437,10 +508,22 @@ static zx_value struct_ctor(zx_value ctx, zx_value args) {
   zx_value obj = zxv_record("format", fmt, "size", sz);
   zxv_set(obj, zxv_string("pack"), zxv_bind(struct_obj_pack, obj));
   zxv_set(obj, zxv_string("unpack"), zxv_bind(struct_obj_unpack, obj));
+  zx_set(obj, "pack_into", zxv_bind(struct_obj_pack_into, obj));
+  zx_set(obj, "unpack_from", zxv_bind(struct_obj_unpack_from, obj));
+  zx_set(obj, "iter_unpack", zxv_bind(struct_obj_iter_unpack, obj));
   return obj;
 }
 
 static void zx_module_init(void) {
+  Value error = zxv_bind(struct_error, zx_undefined());
+  zx_set(error, "kind", "error");
+  zx_set(error, "__name__", "error");
+  zxv_export("error", error, "any");
+  zxv_export(
+      "pack_into", zxv_bind(py_pack_into, zx_undefined()),
+      "(format: string, buffer: Uint8Array, offset: number, ...values: any[]) => void");
+  zxv_export("iter_unpack", zxv_bind(py_iter_unpack, zx_undefined()),
+             "(format: string, buffer: Uint8Array) => any[]");
   zxv_export("calcsize", zxv_bind(py_calcsize, zxv_undefined()),
              "(format: string) => number");
   zxv_export("pack", zxv_bind(py_pack, zxv_undefined()),
