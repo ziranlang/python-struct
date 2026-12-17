@@ -157,7 +157,7 @@ static zx_value pack_into_buf(const char *fmt, zx_value args, size_t arg_start,
         out[pos++] = src[0];
         free(src);
       } else if (code == '?') {
-        out[pos++] = zxv_truth(v) ? 1 : 0;
+        out[pos++] = py_truth(v) ? 1 : 0;
       } else if (code == 'e' || code == 'f' || code == 'd') {
         double value = zxv_as_number(v);
         /* Finite values at the midpoint above the largest binary16 round to
@@ -177,7 +177,8 @@ static zx_value pack_into_buf(const char *fmt, zx_value args, size_t arg_start,
   return zxv_null();
 }
 
-static zx_value unpack_from_buf(const char *fmt, const uint8_t *buf, size_t blen) {
+static zx_value unpack_from_buf(zx_value ctx, const char *fmt, const uint8_t *buf,
+                                size_t blen) {
   int big = is_big_endian(&fmt);
   zx_value out = zxv_array();
   size_t pos = 0, idx = 0;
@@ -223,7 +224,7 @@ static zx_value unpack_from_buf(const char *fmt, const uint8_t *buf, size_t blen
         zxv_set(out, zxv_number((double)idx++), zxv_boolean(buf[pos] != 0));
       } else if (code == 'e' || code == 'f' || code == 'd') {
         zxv_set(out, zxv_number((double)idx++),
-                zxv_number(ziran_unpack_float_ordered(buf + pos, (int)sz, big)));
+                py_float(ctx, ziran_unpack_float_ordered(buf + pos, (int)sz, big)));
       } else {
         uint64_t u = read_u64(buf + pos, sz, big);
         if (code == 'b') {
@@ -281,7 +282,7 @@ static zx_value py_unpack(zx_value ctx, zx_value args) {
     free(fmt);
     py_throw("error", "unpack requires a buffer of exact size");
   }
-  zx_value out = unpack_from_buf(fmt, buf, blen);
+  zx_value out = unpack_from_buf(ctx, fmt, buf, blen);
   free(buf);
   free(fmt);
   return out;
@@ -304,7 +305,7 @@ static Value py_unpack_from(Value ctx, Value args) {
   size_t size = calc_size_cstr(fmt), len;
   uint8_t *data = py_bytes_data(zx_get(args, 1), &len);
   size_t offset = buffer_offset(zx_get(args, 2), len, size);
-  Value out = unpack_from_buf(fmt, data + offset, size);
+  Value out = unpack_from_buf(ctx, fmt, data + offset, size);
   free(fmt);
   free(data);
   return out;
@@ -348,7 +349,7 @@ static Value py_iter_unpack(Value ctx, Value args) {
   }
   Value result = zx_array();
   for (size_t i = 0; i < len; i += size) {
-    zx_set(result, i / size, unpack_from_buf(fmt, data + i, size));
+    zx_set(result, i / size, unpack_from_buf(ctx, fmt, data + i, size));
   }
   free(fmt);
   free(data);
@@ -376,7 +377,7 @@ static Value struct_obj_pack(Value self, Value args) {
 }
 
 static Value struct_obj_unpack(Value self, Value args) {
-  return py_unpack(zx_undefined(), prepend_format(self, args));
+  return py_unpack(self, prepend_format(self, args));
 }
 
 static Value struct_obj_pack_into(Value self, Value args) {
@@ -384,18 +385,19 @@ static Value struct_obj_pack_into(Value self, Value args) {
 }
 
 static Value struct_obj_unpack_from(Value self, Value args) {
-  return py_unpack_from(zx_undefined(), prepend_format(self, args));
+  return py_unpack_from(self, prepend_format(self, args));
 }
 
 static Value struct_obj_iter_unpack(Value self, Value args) {
-  return py_iter_unpack(zx_undefined(), prepend_format(self, args));
+  return py_iter_unpack(self, prepend_format(self, args));
 }
 
 static zx_value struct_ctor(zx_value ctx, zx_value args) {
   (void)ctx;
   zx_value fmt = zxv_get(args, zxv_number(0));
   zx_value sz = py_calcsize(zxv_undefined(), zxv_list(fmt));
-  zx_value obj = zxv_record("format", fmt, "size", sz);
+  zx_value obj =
+      zxv_record("format", fmt, "size", sz, "$float", py_numeric_factory(ctx));
   zxv_set(obj, zxv_string("pack"), zxv_bind(struct_obj_pack, obj));
   zxv_set(obj, zxv_string("unpack"), zxv_bind(struct_obj_unpack, obj));
   zx_set(obj, "pack_into", zxv_bind(struct_obj_pack_into, obj));
@@ -404,7 +406,17 @@ static zx_value struct_ctor(zx_value ctx, zx_value args) {
   return obj;
 }
 
+static Value python_numeric(Value unused, Value args) {
+  (void)unused;
+  Value ctx = py_numeric_context(zx_get(args, 0), zx_undefined());
+  return zx_props("unpack", zxv_bind(py_unpack, ctx), "unpack_from",
+                  zxv_bind(py_unpack_from, ctx), "iter_unpack",
+                  zxv_bind(py_iter_unpack, ctx), "Struct", zxv_bind(struct_ctor, ctx));
+}
+
 static void zx_module_init(void) {
+  zxv_export("_python_numeric", zxv_bind(python_numeric, zx_undefined()),
+             "(wrap: (value: number) => any) => any");
   Value error = zxv_bind(struct_error, zx_undefined());
   zx_set(error, "kind", "error");
   zx_set(error, "__name__", "error");
