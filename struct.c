@@ -415,25 +415,17 @@ static Value python_numeric(Value unused, Value args) {
 }
 
 static void zx_module_init(void) {
-  zxv_export("_python_numeric", zxv_bind(python_numeric, zx_undefined()),
-             "(wrap: (value: number) => any) => any");
+  zxv_export("_python_numeric", zxv_bind(python_numeric, zx_undefined()));
   Value error = zxv_bind(struct_error, zx_undefined());
   zx_set(error, "kind", "error");
   zx_set(error, "__name__", "error");
-  zxv_export("error", error, "any");
+  zxv_export("error", error);
   zxv_export(
-      "pack_into", zxv_bind(py_pack_into, zx_undefined()),
-      "(format: string, buffer: Uint8Array, offset: number, ...values: any[]) => void");
-  zxv_export("iter_unpack", zxv_bind(py_iter_unpack, zx_undefined()),
-             "(format: string, buffer: Uint8Array) => any[]");
-  zxv_export("calcsize", zxv_bind(py_calcsize, zxv_undefined()),
-             "(format: string) => number");
-  zxv_export("pack", zxv_bind(py_pack, zxv_undefined()),
-             "(format: string, ...values: any[]) => Uint8Array");
-  zxv_export("unpack", zxv_bind(py_unpack, zxv_undefined()),
-             "(format: string, buffer: Uint8Array) => any[]");
-  zxv_export("unpack_from", zxv_bind(py_unpack_from, zxv_undefined()),
-             "(format: string, buffer: Uint8Array, offset?: number) => any[]");
-  zxv_export("Struct", zxv_bind(struct_ctor, zxv_undefined()),
-             "(format: string) => any");
+      "pack_into", zxv_bind(py_pack_into, zx_undefined()));
+  zxv_export("iter_unpack", zxv_bind(py_iter_unpack, zx_undefined()));
+  zxv_export("calcsize", zxv_bind(py_calcsize, zxv_undefined()));
+  zxv_export("pack", zxv_bind(py_pack, zxv_undefined()));
+  zxv_export("unpack", zxv_bind(py_unpack, zxv_undefined()));
+  zxv_export("unpack_from", zxv_bind(py_unpack_from, zxv_undefined()));
+  zxv_export("Struct", zxv_bind(struct_ctor, zxv_undefined()));
 }
