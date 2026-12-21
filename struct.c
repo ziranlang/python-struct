@@ -1,5 +1,6 @@
 #include "../bytes/ieee754.h"
 #include "../python/py_common.h"
+#include "../python/py_text.h"
 #include <zx.h>
 
 static size_t item_size(char code) {
@@ -420,8 +421,7 @@ static void zx_module_init(void) {
   zx_set(error, "kind", "error");
   zx_set(error, "__name__", "error");
   zxv_export("error", error);
-  zxv_export(
-      "pack_into", zxv_bind(py_pack_into, zx_undefined()));
+  zxv_export("pack_into", zxv_bind(py_pack_into, zx_undefined()));
   zxv_export("iter_unpack", zxv_bind(py_iter_unpack, zx_undefined()));
   zxv_export("calcsize", zxv_bind(py_calcsize, zxv_undefined()));
   zxv_export("pack", zxv_bind(py_pack, zxv_undefined()));
