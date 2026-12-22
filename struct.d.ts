@@ -13,6 +13,6 @@ export declare function iter_unpack(...args: any[]): any;
 
 export declare function pack_into(...args: any[]): any;
 
-export const error: any;
+export declare const error: any;
 
 export declare function _python_numeric(...args: any[]): any;
