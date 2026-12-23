@@ -3,7 +3,44 @@
 #include "../python/py_text.h"
 #include <zx.h>
 
-static size_t item_size(char code) {
+static Value error_type(void);
+
+static Value make_error(Value ctx, Value args) {
+  (void)ctx;
+  Value message = zx_length(args) ? zx_get(args, 0) : zx("");
+  return zx_props("$type", error_type(), "kind", "error", "message", message, "args",
+                  py_tuple_from_array(args));
+}
+
+static Value error_type(void) {
+  static Value type;
+  if (!zx_equal(zxv_typeof(type), "function")) {
+    type = zxv_bind(make_error, zx_undefined());
+    zx_set(type, "kind", "error");
+    zx_set(type, "__name__", "error");
+    zx_set(type, "__module__", "struct");
+  }
+  return type;
+}
+
+static void fail_with(Value message) {
+  zxv_throw(make_error(zx_undefined(), zx_list(message)));
+}
+
+static void fail(const char *message) {
+  fail_with(zx(message));
+}
+
+/* A format says the byte order once and then lists items. Without a sign or with '@',
+ * items have the sizes and the alignment of a 64-bit machine. */
+typedef struct {
+  const char *at;
+  int big, native;
+  char code;
+  size_t count, size, offset;
+} Format;
+
+static size_t item_size(char code, int native) {
   switch (code) {
   case 'x':
   case 'c':
@@ -19,57 +56,103 @@ static size_t item_size(char code) {
     return 2;
   case 'i':
   case 'I':
-  case 'l':
-  case 'L':
   case 'f':
     return 4;
+  case 'l':
+  case 'L':
+    return native ? 8 : 4;
+  case 'n':
+  case 'N':
+  case 'P':
+    return native ? 8 : 0;
   case 'q':
   case 'Q':
   case 'd':
     return 8;
   default:
-    py_throw("error", "bad char in struct format");
+    return 0;
   }
 }
 
-static int is_big_endian(const char **fmt) {
-  char c = **fmt;
-  if (c == '<') {
-    (*fmt)++;
-    return 0;
+static Format format_start(const char *text) {
+  Format f = {text, 0, 1, 0, 0, 0, 0};
+  if (*text && strchr("<>!=@", *text)) {
+    f.at++;
+    f.big = *text == '>' || *text == '!';
+    f.native = *text == '@';
   }
-  if (c == '>' || c == '!') {
-    (*fmt)++;
-    return 1;
-  }
-  if (c == '=' || c == '@') {
-    (*fmt)++;
-    return 0;
-  }
-  return 0;
+  return f;
 }
 
-static size_t calc_size_cstr(const char *fmt) {
-  is_big_endian(&fmt);
-  size_t total = 0;
-  while (*fmt) {
-    if (*fmt == ' ' || *fmt == '\t') {
-      fmt++;
-      continue;
-    }
-    size_t count = 1;
-    if (*fmt >= '0' && *fmt <= '9') {
-      count = 0;
-      while (*fmt >= '0' && *fmt <= '9') {
-        count = count * 10 + (size_t)(*fmt++ - '0');
-      }
-      if (!*fmt) {
-        py_throw("error", "repeat count given without format specifier");
-      }
-    }
-    total += count * item_size(*fmt++);
+/* Reads the next item. OFFSET becomes the place of its first byte. */
+static int format_next(Format *f) {
+  f->offset += f->code ? f->count * f->size : 0;
+  while (*f->at && strchr(" \t\n\r\f\v", *f->at)) {
+    f->at++;
   }
-  return total;
+  f->code = 0;
+  if (!*f->at) {
+    return 0;
+  }
+  f->count = 1;
+  if (*f->at >= '0' && *f->at <= '9') {
+    f->count = 0;
+    while (*f->at >= '0' && *f->at <= '9') {
+      f->count = f->count * 10 + (size_t)(*f->at++ - '0');
+      if (f->count > 0x7fffffff) {
+        fail("total struct size too long");
+      }
+    }
+    if (!*f->at) {
+      fail("repeat count given without format specifier");
+    }
+  }
+  f->code = *f->at++;
+  f->size = item_size(f->code, f->native);
+  if (!f->size) {
+    fail("bad char in struct format");
+  }
+  if (f->native) {
+    f->offset += (f->size - f->offset % f->size) % f->size;
+  }
+  return 1;
+}
+
+static int is_text(char code) {
+  return code == 's' || code == 'p';
+}
+
+/* The size of a record, and with ITEMS the number of its values. */
+static size_t record_size(const char *text, size_t *items) {
+  Format f = format_start(text);
+  size_t values = 0;
+  while (format_next(&f)) {
+    values += f.code == 'x' ? 0 : is_text(f.code) ? 1 : f.count;
+  }
+  if (items) {
+    *items = values;
+  }
+  return f.offset;
+}
+
+static Value count_text(double number) {
+  return zxv_to_string(zx(number));
+}
+
+static char *format_text(Value value) {
+  if (zxv_is_string(value)) {
+    return py_cstr(value, NULL);
+  }
+  if (!py_is_bytes(value)) {
+    py_throw_val("TypeError", zx_join("Struct() argument 1 must be a str or bytes "
+                                      "object, not ",
+                                      py_type_name(value)));
+  }
+  size_t length = 0;
+  uint8_t *data = py_bytes_data(value, &length);
+  char *text = realloc(data, length + 1);
+  text[length] = 0;
+  return text;
 }
 
 static void write_u64(uint8_t *dst, uint64_t val, size_t nbytes, int big) {
@@ -88,225 +171,254 @@ static uint64_t read_u64(const uint8_t *src, size_t nbytes, int big) {
   return val;
 }
 
-static zx_value pack_into_buf(const char *fmt, zx_value args, size_t arg_start,
-                              uint8_t *out, size_t out_len) {
-  int big = is_big_endian(&fmt);
-  size_t pos = 0, aidx = arg_start, argc = (size_t)zxv_length(args);
-  while (*fmt) {
-    if (*fmt == ' ' || *fmt == '\t') {
-      fmt++;
-      continue;
-    }
-    size_t count = 1;
-    int has_count = 0;
-    if (*fmt >= '0' && *fmt <= '9') {
-      has_count = 1;
-      count = 0;
-      while (*fmt >= '0' && *fmt <= '9') {
-        count = count * 10 + (size_t)(*fmt++ - '0');
-      }
-    }
-    char code = *fmt++;
-    size_t sz = item_size(code);
-    if (pos + count * sz > out_len) {
-      py_throw("error", "buffer too small for pack");
-    }
-    if (code == 'x') {
-      memset(out + pos, 0, count);
-      pos += count;
-      continue;
-    }
-    if (code == 's' || code == 'p') {
-      if (aidx >= argc) {
-        py_throw("error", "pack requires more arguments");
-      }
-      size_t blen = 0;
-      uint8_t *src = py_bytes_data(zxv_get(args, zxv_number((double)aidx++)), &blen);
-      if (code == 's') {
-        size_t copy = blen < count ? blen : count;
-        memset(out + pos, 0, count);
-        memcpy(out + pos, src, copy);
-      } else {
-        size_t maxc = count > 0 ? count - 1 : 0;
-        size_t copy = blen < maxc ? blen : maxc;
-        if (copy > 255) {
-          copy = 255;
-        }
-        memset(out + pos, 0, count);
-        if (count > 0) {
-          out[pos] = (uint8_t)copy;
-          memcpy(out + pos + 1, src, copy);
-        }
-      }
-      free(src);
-      pos += count;
-      continue;
-    }
-    (void)has_count;
-    for (size_t k = 0; k < count; k++) {
-      if (aidx >= argc) {
-        py_throw("error", "pack requires more arguments");
-      }
-      zx_value v = zxv_get(args, zxv_number((double)aidx++));
-      if (code == 'c') {
-        size_t blen = 0;
-        uint8_t *src = py_bytes_data(v, &blen);
-        if (blen != 1) {
-          free(src);
-          py_throw("error", "char format requires a bytes object of length 1");
-        }
-        out[pos++] = src[0];
-        free(src);
-      } else if (code == '?') {
-        out[pos++] = py_truth(v) ? 1 : 0;
-      } else if (code == 'e' || code == 'f' || code == 'd') {
-        double value = zxv_as_number(v);
-        /* Finite values at the midpoint above the largest binary16 round to
-         * infinity. Python signals overflow instead of storing that result. */
-        if (code == 'e' && isfinite(value) && fabs(value) >= 65520.0) {
-          py_throw("OverflowError", "float too large to pack with e format");
-        }
-        ziran_pack_float_ordered(out + pos, value, (int)sz, big);
-        pos += sz;
-      } else {
-        int64_t iv = (int64_t)zxv_as_number(v);
-        write_u64(out + pos, (uint64_t)iv, sz, big);
-        pos += sz;
-      }
-    }
-  }
-  return zxv_null();
+static int is_signed(char code) {
+  return code && strchr("bhilqn", code) != NULL;
 }
 
-static zx_value unpack_from_buf(zx_value ctx, const char *fmt, const uint8_t *buf,
-                                size_t blen) {
-  int big = is_big_endian(&fmt);
-  zx_value out = zxv_array();
-  size_t pos = 0, idx = 0;
-  while (*fmt) {
-    if (*fmt == ' ' || *fmt == '\t') {
-      fmt++;
+/* Integers above 2**53 arrive as big integers, so the digits are read as text. */
+static uint64_t integer_bits(Value value, const Format *f) {
+  if (!py_absent(value) && !py_is_float(value) &&
+      zx_equal(zxv_typeof(value), "object") && !py_absent(zx_get(value, "__index__"))) {
+    value = zx_method(value, "__index__");
+  }
+  int big = zx_equal(zxv_typeof(value), "bigint");
+  if (!big && !zx_equal(zxv_typeof(value), "boolean") &&
+      (!zxv_is_number(value) || py_is_float(value))) {
+    fail("required argument is not an integer");
+  }
+  uint64_t magnitude = 0,
+           top = f->size == 8 ? UINT64_MAX : ((uint64_t)1 << (f->size * 8)) - 1;
+  uint64_t limit = is_signed(f->code) ? top / 2 : top;
+  int negative = 0, over = 0;
+  if (big) {
+    char *digits = py_cstr(zxv_to_string(value), NULL), *at = digits;
+    negative = *at == '-';
+    for (at += negative; *at; at++) {
+      uint64_t digit = (uint64_t)(*at - '0');
+      over = over || magnitude > (UINT64_MAX - digit) / 10;
+      magnitude = magnitude * 10 + digit;
+    }
+    free(digits);
+  } else {
+    double number = zx_number(value);
+    negative = number < 0;
+    over = fabs(number) >= 18446744073709551616.0;
+    magnitude = over ? 0 : (uint64_t)fabs(number);
+  }
+  if (over || magnitude > (negative ? (is_signed(f->code) ? limit + 1 : 0) : limit)) {
+    char low[32] = "0", text[128];
+    if (is_signed(f->code)) {
+      snprintf(low, sizeof low, "-%llu", (unsigned long long)limit + 1);
+    }
+    snprintf(text, sizeof text, "'%c' format requires %s <= number <= %llu", f->code,
+             low, (unsigned long long)limit);
+    fail(text);
+  }
+  return negative ? 0 - magnitude : magnitude;
+}
+
+static void pack_text(const Format *f, Value value, uint8_t *out) {
+  size_t length = 0;
+  if (!py_is_bytes(value) && !zx_truth(zx_get(value, "$buffer"))) {
+    fail(f->code == 's' ? "argument for 's' must be a bytes object"
+                        : "argument for 'p' must be a bytes object");
+  }
+  uint8_t *data = py_bytes_data(value, &length);
+  size_t head = f->code == 'p' && f->count > 0, room = f->count - head;
+  size_t copy = length < room ? length : room;
+  if (head) {
+    copy = copy > 255 ? 255 : copy;
+    out[0] = (uint8_t)copy;
+  }
+  memcpy(out + head, data, copy);
+  free(data);
+}
+
+static void pack_one(const Format *f, Value value, uint8_t *out) {
+  if (f->code == 'c') {
+    size_t length = 0;
+    uint8_t *data = py_is_bytes(value) ? py_bytes_data(value, &length) : NULL;
+    if (length != 1) {
+      free(data);
+      fail("char format requires a bytes object of length 1");
+    }
+    out[0] = data[0];
+    free(data);
+  } else if (f->code == '?') {
+    out[0] = py_truth(value) ? 1 : 0;
+  } else if (f->code == 'e' || f->code == 'f' || f->code == 'd') {
+    if (!py_is_real(value) && !zx_equal(zxv_typeof(value), "bigint")) {
+      fail("required argument is not a float");
+    }
+    double number;
+    if (zx_equal(zxv_typeof(value), "bigint")) {
+      char *digits = py_cstr(zxv_to_string(value), NULL);
+      number = strtod(digits, NULL);
+      free(digits);
+    } else {
+      number = zx_number(value);
+    }
+    /* Finite values from the midpoint above the largest value round to infinity.
+     * Python reports them instead. */
+    if (isfinite(number) &&
+        ((f->code == 'e' && fabs(number) >= 65520.0) ||
+         (f->code == 'f' && fabs(number) >= 3.4028235677973366e38))) {
+      py_throw("OverflowError", f->code == 'e'
+                                    ? "float too large to pack with e format"
+                                    : "float too large to pack with f format");
+    }
+    ziran_pack_float_ordered(out, number, (int)f->size, f->big);
+  } else {
+    write_u64(out, integer_bits(value, f), f->size, f->big);
+  }
+}
+
+/* The values of ARGS from FIRST on, as the bytes of one record. */
+static uint8_t *pack_record(const char *text, Value args, size_t first, size_t *size) {
+  size_t items, given = (size_t)zx_length(args) - first;
+  *size = record_size(text, &items);
+  if (items != given) {
+    fail_with(zx_join("pack expected ", count_text((double)items),
+                      " items for packing (got ", count_text((double)given), ")"));
+  }
+  uint8_t *out = calloc(*size ? *size : 1, 1);
+  Format f = format_start(text);
+  while (format_next(&f)) {
+    if (f.code == 'x') {
       continue;
     }
-    size_t count = 1;
-    if (*fmt >= '0' && *fmt <= '9') {
-      count = 0;
-      while (*fmt >= '0' && *fmt <= '9') {
-        count = count * 10 + (size_t)(*fmt++ - '0');
+    if (is_text(f.code)) {
+      pack_text(&f, zx_get(args, first++), out + f.offset);
+      continue;
+    }
+    for (size_t i = 0; i < f.count; i++) {
+      pack_one(&f, zx_get(args, first++), out + f.offset + i * f.size);
+    }
+  }
+  return out;
+}
+
+/* CONTEXT holds Python's constructor for integers above 2**53. */
+static Value integer_value(Value context, uint64_t bits, const Format *f) {
+  int negative = is_signed(f->code) && bits >> (f->size * 8 - 1);
+  if (negative && f->size < 8) {
+    bits |= ~(uint64_t)0 << (f->size * 8);
+  }
+  uint64_t magnitude = negative ? 0 - bits : bits;
+  Value wide = py_numeric_payload(context);
+  if (magnitude > 9007199254740991ULL && zx_equal(zxv_typeof(wide), "function")) {
+    char digits[32];
+    snprintf(digits, sizeof digits, "%s%llu", negative ? "-" : "",
+             (unsigned long long)magnitude);
+    return zx_call(wide, digits);
+  }
+  return zx(negative ? -(double)magnitude : (double)magnitude);
+}
+
+static Value unpack_one(Value context, const Format *f, const uint8_t *from) {
+  if (f->code == 'c') {
+    return py_make_bytes(from, 1);
+  }
+  if (f->code == '?') {
+    return zx_bool(from[0] != 0);
+  }
+  if (f->code == 'e' || f->code == 'f' || f->code == 'd') {
+    return py_float(context, ziran_unpack_float_ordered(from, (int)f->size, f->big));
+  }
+  return integer_value(context, read_u64(from, f->size, f->big), f);
+}
+
+static Value unpack_record(Value context, const char *text, const uint8_t *data) {
+  Value out = zx_array();
+  Format f = format_start(text);
+  while (format_next(&f)) {
+    const uint8_t *from = data + f.offset;
+    if (f.code == 's') {
+      zxv_append(out, py_make_bytes(from, f.count));
+    } else if (f.code == 'p') {
+      size_t room = f.count ? f.count - 1 : 0, length = f.count ? from[0] : 0;
+      zxv_append(out, py_make_bytes(from + 1, length < room ? length : room));
+    } else if (f.code != 'x') {
+      for (size_t i = 0; i < f.count; i++) {
+        zxv_append(out, unpack_one(context, &f, from + i * f.size));
       }
-    }
-    char code = *fmt++;
-    size_t sz = item_size(code);
-    if (pos + count * sz > blen) {
-      py_throw("error", "unpack requires a buffer of sufficient size");
-    }
-    if (code == 'x') {
-      pos += count;
-      continue;
-    }
-    if (code == 's') {
-      zxv_set(out, zxv_number((double)idx++), py_make_bytes(buf + pos, count));
-      pos += count;
-      continue;
-    }
-    if (code == 'p') {
-      size_t plen = count > 0 ? buf[pos] : 0;
-      if (plen > count - 1) {
-        plen = count - 1;
-      }
-      zxv_set(out, zxv_number((double)idx++), py_make_bytes(buf + pos + 1, plen));
-      pos += count;
-      continue;
-    }
-    for (size_t k = 0; k < count; k++) {
-      if (code == 'c') {
-        zxv_set(out, zxv_number((double)idx++), py_make_bytes(buf + pos, 1));
-      } else if (code == '?') {
-        zxv_set(out, zxv_number((double)idx++), zxv_boolean(buf[pos] != 0));
-      } else if (code == 'e' || code == 'f' || code == 'd') {
-        zxv_set(out, zxv_number((double)idx++),
-                py_float(ctx, ziran_unpack_float_ordered(buf + pos, (int)sz, big)));
-      } else {
-        uint64_t u = read_u64(buf + pos, sz, big);
-        if (code == 'b') {
-          zxv_set(out, zxv_number((double)idx++), zxv_number((double)(int8_t)u));
-        } else if (code == 'B') {
-          zxv_set(out, zxv_number((double)idx++), zxv_number((double)(uint8_t)u));
-        } else if (code == 'h') {
-          zxv_set(out, zxv_number((double)idx++), zxv_number((double)(int16_t)u));
-        } else if (code == 'H') {
-          zxv_set(out, zxv_number((double)idx++), zxv_number((double)(uint16_t)u));
-        } else if (code == 'i' || code == 'l') {
-          zxv_set(out, zxv_number((double)idx++), zxv_number((double)(int32_t)u));
-        } else if (code == 'I' || code == 'L') {
-          zxv_set(out, zxv_number((double)idx++), zxv_number((double)(uint32_t)u));
-        } else if (code == 'q') {
-          zxv_set(out, zxv_number((double)idx++), zxv_number((double)(int64_t)u));
-        } else {
-          zxv_set(out, zxv_number((double)idx++), zxv_number((double)u));
-        }
-      }
-      pos += sz;
     }
   }
   return py_tuple_from_array(out);
 }
 
-static zx_value py_calcsize(zx_value ctx, zx_value args) {
+static Value py_calcsize(Value ctx, Value args) {
   (void)ctx;
-  char *fmt = py_cstr(zxv_get(args, zxv_number(0)), NULL);
-  size_t sz = calc_size_cstr(fmt);
+  char *fmt = format_text(zx_get(args, 0));
+  size_t size = record_size(fmt, NULL);
   free(fmt);
-  return zxv_number((double)sz);
+  return zx((double)size);
 }
 
-static zx_value py_pack(zx_value ctx, zx_value args) {
+static Value py_pack(Value ctx, Value args) {
   (void)ctx;
-  char *fmt = py_cstr(zxv_get(args, zxv_number(0)), NULL);
-  size_t sz = calc_size_cstr(fmt);
-  uint8_t *buf = (uint8_t *)calloc(sz ? sz : 1, 1);
-  pack_into_buf(fmt, args, 1, buf, sz);
-  zx_value out = py_make_bytes(buf, sz);
-  free(buf);
+  char *fmt = format_text(zx_get(args, 0));
+  size_t size;
+  uint8_t *data = pack_record(fmt, args, 1, &size);
+  Value out = py_make_bytes(data, size);
+  free(data);
   free(fmt);
   return out;
 }
 
-static zx_value py_unpack(zx_value ctx, zx_value args) {
-  (void)ctx;
-  char *fmt = py_cstr(zxv_get(args, zxv_number(0)), NULL);
-  size_t sz = calc_size_cstr(fmt);
-  size_t blen = 0;
-  uint8_t *buf = py_bytes_data(zxv_get(args, zxv_number(1)), &blen);
-  if (blen != sz) {
-    free(buf);
+static Value py_unpack(Value ctx, Value args) {
+  char *fmt = format_text(zx_get(args, 0));
+  size_t size = record_size(fmt, NULL), length = 0;
+  uint8_t *data = py_bytes_data(zx_get(args, 1), &length);
+  if (length != size) {
+    free(data);
     free(fmt);
-    py_throw("error", "unpack requires a buffer of exact size");
+    fail_with(
+        zx_join("unpack requires a buffer of ", count_text((double)size), " bytes"));
   }
-  zx_value out = unpack_from_buf(ctx, fmt, buf, blen);
-  free(buf);
+  Value out = unpack_record(ctx, fmt, data);
+  free(data);
   free(fmt);
   return out;
 }
 
-static size_t buffer_offset(Value v, size_t len, size_t size) {
-  double offset = py_absent(v) ? 0 : zx_number(v);
-  if (offset < 0) {
-    offset += len;
+static size_t buffer_offset(Value v, size_t length, size_t size, const char *what) {
+  double offset = py_absent(v) ? 0 : zx_number(v), given = offset;
+  if (offset != floor(offset) || py_is_float(v)) {
+    py_throw("TypeError", "'float' object cannot be interpreted as an integer");
   }
-  if (offset < 0 || offset != floor(offset) || size > len || offset > len - size) {
-    py_throw("error", "record does not fit in buffer");
+  int packing = !strcmp(what, "pack_into");
+  if (offset < 0) {
+    if (offset + size > 0) {
+      fail_with(zx_join(packing ? "no space to pack " : "not enough data to unpack ",
+                        count_text((double)size), " bytes at offset ",
+                        count_text(given)));
+    }
+    offset += length;
+    if (offset < 0) {
+      fail_with(zx_join("offset ", count_text(given), " out of range for ",
+                        count_text((double)length), "-byte buffer"));
+    }
+  }
+  if (offset + size > length) {
+    fail_with(zx_join(what, " requires a buffer of at least ",
+                      count_text((double)size + offset), " bytes for ",
+                      packing ? "packing " : "unpacking ", count_text((double)size),
+                      " bytes at offset ", count_text(offset),
+                      " (actual buffer size is ", count_text((double)length), ")"));
   }
   return (size_t)offset;
 }
 
 static Value py_unpack_from(Value ctx, Value args) {
-  (void)ctx;
-  char *fmt = py_cstr(zx_get(args, 0), NULL);
-  size_t size = calc_size_cstr(fmt), len;
-  uint8_t *data = py_bytes_data(zx_get(args, 1), &len);
-  size_t offset = buffer_offset(zx_get(args, 2), len, size);
-  Value out = unpack_from_buf(ctx, fmt, data + offset, size);
+  Value kw;
+  size_t n = py_split_args(args, &kw);
+  char *fmt = format_text(zx_get(args, 0));
+  size_t size = record_size(fmt, NULL), length;
+  uint8_t *data = py_bytes_data(py_require_arg(args, n, 1, kw, "buffer"), &length);
+  size_t offset = buffer_offset(py_arg(args, n, 2, kw, "offset", zx(0)), length, size,
+                                "unpack_from");
+  Value out = unpack_record(ctx, fmt, data + offset);
   free(fmt);
   free(data);
   return out;
@@ -314,18 +426,17 @@ static Value py_unpack_from(Value ctx, Value args) {
 
 static Value py_pack_into(Value ctx, Value args) {
   (void)ctx;
-  char *fmt = py_cstr(zx_get(args, 0), NULL);
-  size_t size = calc_size_cstr(fmt);
+  char *fmt = format_text(zx_get(args, 0));
   Value target = zx_get(args, 1);
   int view = zx_truth(zx_get(target, "$buffer"));
   if (view && zx_number(zx_get(target, "$stride")) != 1) {
     py_throw("BufferError", "expected a contiguous buffer");
   }
-  size_t len = view ? (size_t)zx_number(zx_method(target, "__len__"))
-                    : (size_t)zx_length(target);
-  size_t offset = buffer_offset(zx_get(args, 2), len, size);
-  uint8_t *data = calloc(size ? size : 1, 1);
-  pack_into_buf(fmt, args, 3, data, size);
+  size_t length = view ? (size_t)zx_number(zx_method(target, "__len__"))
+                       : (size_t)zx_length(target);
+  size_t size;
+  uint8_t *data = pack_record(fmt, args, 3, &size);
+  size_t offset = buffer_offset(zx_get(args, 2), length, size, "pack_into");
   for (size_t i = 0; i < size; i++) {
     if (view) {
       zx_method(target, "__setitem__", offset + i, data[i]);
@@ -339,36 +450,31 @@ static Value py_pack_into(Value ctx, Value args) {
 }
 
 static Value py_iter_unpack(Value ctx, Value args) {
-  (void)ctx;
-  char *fmt = py_cstr(zx_get(args, 0), NULL);
-  size_t size = calc_size_cstr(fmt), len;
-  uint8_t *data = py_bytes_data(zx_get(args, 1), &len);
-  if (!size || len % size) {
+  char *fmt = format_text(zx_get(args, 0));
+  size_t size = record_size(fmt, NULL), length;
+  uint8_t *data = py_bytes_data(zx_get(args, 1), &length);
+  if (!size || length % size) {
     free(fmt);
     free(data);
-    py_throw("error", "iter_unpack requires a nonzero record size dividing the buffer");
+    fail_with(size ? zx_join("iterative unpacking requires a buffer of a "
+                             "multiple of ",
+                             count_text((double)size), " bytes")
+                   : zx("cannot iteratively unpack with a struct of "
+                        "length 0"));
   }
   Value result = zx_array();
-  for (size_t i = 0; i < len; i += size) {
-    zx_set(result, i / size, unpack_from_buf(ctx, fmt, data + i, size));
+  for (size_t i = 0; i < length; i += size) {
+    zxv_append(result, unpack_record(ctx, fmt, data + i));
   }
   free(fmt);
   free(data);
   return result;
 }
 
-static Value struct_error(Value ctx, Value args) {
-  (void)ctx;
-  return zx_props("kind", "error", "message", zx_get(args, 0), "args",
-                  py_tuple_from_array(args));
-}
-
-static zx_value prepend_format(zx_value self, zx_value args) {
-  zx_value full = zxv_array();
-  zxv_set(full, zxv_number(0), zxv_get(self, zxv_string("format")));
-  size_t len = (size_t)zxv_length(args);
-  for (size_t i = 0; i < len; i++) {
-    zxv_set(full, zxv_number((double)(i + 1)), zxv_get(args, zxv_number((double)i)));
+static Value prepend_format(Value self, Value args) {
+  Value full = zx_list(zx_get(self, "format"));
+  for (int i = 0; i < zx_length(args); i++) {
+    zxv_append(full, zx_get(args, i));
   }
   return full;
 }
@@ -393,23 +499,29 @@ static Value struct_obj_iter_unpack(Value self, Value args) {
   return py_iter_unpack(self, prepend_format(self, args));
 }
 
-static zx_value struct_ctor(zx_value ctx, zx_value args) {
-  (void)ctx;
-  zx_value fmt = zxv_get(args, zxv_number(0));
-  zx_value sz = py_calcsize(zxv_undefined(), zxv_list(fmt));
-  zx_value obj =
-      zxv_record("format", fmt, "size", sz, "$float", py_numeric_factory(ctx));
-  zxv_set(obj, zxv_string("pack"), zxv_bind(struct_obj_pack, obj));
-  zxv_set(obj, zxv_string("unpack"), zxv_bind(struct_obj_unpack, obj));
+static Value struct_obj_text(Value self, Value args) {
+  (void)args;
+  return zx_join("Struct('", zx_get(self, "format"), "')");
+}
+
+static Value struct_ctor(Value ctx, Value args) {
+  char *text = format_text(zx_get(args, 0));
+  Value fmt = zxv_string(text), size = zx((double)record_size(text, NULL));
+  free(text);
+  Value obj = zx_props("format", fmt, "size", size, "$float", py_numeric_factory(ctx),
+                       "$value", py_numeric_payload(ctx));
+  zx_set(obj, "pack", zxv_bind(struct_obj_pack, obj));
+  zx_set(obj, "unpack", zxv_bind(struct_obj_unpack, obj));
   zx_set(obj, "pack_into", zxv_bind(struct_obj_pack_into, obj));
   zx_set(obj, "unpack_from", zxv_bind(struct_obj_unpack_from, obj));
   zx_set(obj, "iter_unpack", zxv_bind(struct_obj_iter_unpack, obj));
+  zx_set(obj, "__repr__", zxv_bind(struct_obj_text, obj));
   return obj;
 }
 
 static Value python_numeric(Value unused, Value args) {
   (void)unused;
-  Value ctx = py_numeric_context(zx_get(args, 0), zx_undefined());
+  Value ctx = py_numeric_context(zx_get(args, 0), zx_get(args, 1));
   return zx_props("unpack", zxv_bind(py_unpack, ctx), "unpack_from",
                   zxv_bind(py_unpack_from, ctx), "iter_unpack",
                   zxv_bind(py_iter_unpack, ctx), "Struct", zxv_bind(struct_ctor, ctx));
@@ -417,10 +529,7 @@ static Value python_numeric(Value unused, Value args) {
 
 static void zx_module_init(void) {
   zxv_export("_python_numeric", zxv_bind(python_numeric, zx_undefined()));
-  Value error = zxv_bind(struct_error, zx_undefined());
-  zx_set(error, "kind", "error");
-  zx_set(error, "__name__", "error");
-  zxv_export("error", error);
+  zxv_export("error", error_type());
   zxv_export("pack_into", zxv_bind(py_pack_into, zx_undefined()));
   zxv_export("iter_unpack", zxv_bind(py_iter_unpack, zx_undefined()));
   zxv_export("calcsize", zxv_bind(py_calcsize, zxv_undefined()));
