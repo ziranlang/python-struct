@@ -5,11 +5,38 @@
 
 static Value error_type(void);
 
+static Value add_note(Value error, Value args) {
+  Value note = zx_get(args, 0);
+  if (zx_length(args) != 1 || !zxv_is_string(note)) {
+    py_throw("TypeError", "add_note() requires one string argument");
+  }
+  Value notes = zx_get(error, "__notes__");
+  if (py_absent(notes)) {
+    notes = zx_array();
+    zx_set(error, "__notes__", notes);
+  }
+  zxv_append(notes, note);
+  return zx_null();
+}
+
+static Value with_traceback(Value error, Value args) {
+  Value trace = zx_get(args, 0);
+  if (zx_length(args) != 1 ||
+      (!py_absent(trace) && !zx_equal(zx_get(trace, "kind"), zx("traceback")))) {
+    py_throw("TypeError", "__traceback__ must be a traceback or None");
+  }
+  zx_set(error, "__traceback__", py_absent(trace) ? zx_null() : trace);
+  return error;
+}
+
 static Value make_error(Value ctx, Value args) {
   (void)ctx;
   Value message = zx_length(args) ? zx_get(args, 0) : zx("");
-  return zx_props("$type", error_type(), "kind", "error", "message", message, "args",
-                  py_tuple_from_array(args));
+  Value error = zx_props("$type", error_type(), "kind", "error", "message", message,
+                         "args", py_tuple_from_array(args), "__traceback__", zx_null());
+  zx_set(error, "add_note", zxv_bind(add_note, error));
+  zx_set(error, "with_traceback", zxv_bind(with_traceback, error));
+  return error;
 }
 
 static Value error_type(void) {
