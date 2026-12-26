@@ -114,7 +114,7 @@ static Format format_start(const char *text) {
 /* Reads the next item. OFFSET becomes the place of its first byte. */
 static int format_next(Format *f) {
   f->offset += f->code ? f->count * f->size : 0;
-  while (*f->at && strchr(" \t\n\r\f\v", *f->at)) {
+  while (*f->at == ' ' || (*f->at >= '\t' && *f->at <= '\r')) {
     f->at++;
   }
   f->code = 0;
