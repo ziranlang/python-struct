@@ -202,8 +202,16 @@ static int is_signed(char code) {
   return code && strchr("bhilqn", code) != NULL;
 }
 
+/* memoryview assignment uses the same native codecs as struct, but reports
+ * an invalid type separately from an out-of-range value. */
+static void invalid_assignment(char code, int wrong_type) {
+  py_throw_val(wrong_type ? "TypeError" : "ValueError",
+               zx_join("memoryview: invalid ", wrong_type ? "type" : "value",
+                       " for format '", zxv_char(code), "'"));
+}
+
 /* Integers above 2**53 arrive as big integers, so the digits are read as text. */
-static uint64_t integer_bits(Value value, const Format *f) {
+static uint64_t integer_bits(Value value, const Format *f, int assignment) {
   if (!py_absent(value) && !py_is_float(value) &&
       zx_equal(zxv_typeof(value), "object") && !py_absent(zx_get(value, "__index__"))) {
     value = zx_method(value, "__index__");
@@ -211,6 +219,9 @@ static uint64_t integer_bits(Value value, const Format *f) {
   int big = zx_equal(zxv_typeof(value), "bigint");
   if (!big && !zx_equal(zxv_typeof(value), "boolean") &&
       (!zxv_is_number(value) || py_is_float(value))) {
+    if (assignment) {
+      invalid_assignment(f->code, 1);
+    }
     fail("required argument is not an integer");
   }
   uint64_t magnitude = 0,
@@ -232,7 +243,12 @@ static uint64_t integer_bits(Value value, const Format *f) {
     over = fabs(number) >= 18446744073709551616.0;
     magnitude = over ? 0 : (uint64_t)fabs(number);
   }
-  if (over || magnitude > (negative ? (is_signed(f->code) ? limit + 1 : 0) : limit)) {
+  uint64_t negative_limit =
+      is_signed(f->code) || (assignment && f->code == 'P') ? top / 2 + 1 : 0;
+  if (over || magnitude > (negative ? negative_limit : limit)) {
+    if (assignment) {
+      invalid_assignment(f->code, 0);
+    }
     char low[32] = "0", text[128];
     if (is_signed(f->code)) {
       snprintf(low, sizeof low, "-%llu", (unsigned long long)limit + 1);
@@ -261,12 +277,15 @@ static void pack_text(const Format *f, Value value, uint8_t *out) {
   free(data);
 }
 
-static void pack_one(const Format *f, Value value, uint8_t *out) {
+static void pack_one(const Format *f, Value value, uint8_t *out, int assignment) {
   if (f->code == 'c') {
     size_t length = 0;
     uint8_t *data = py_is_bytes(value) ? py_bytes_data(value, &length) : NULL;
     if (length != 1) {
       free(data);
+      if (assignment) {
+        invalid_assignment(f->code, !py_is_bytes(value));
+      }
       fail("char format requires a bytes object of length 1");
     }
     out[0] = data[0];
@@ -275,6 +294,9 @@ static void pack_one(const Format *f, Value value, uint8_t *out) {
     out[0] = py_truth(value) ? 1 : 0;
   } else if (f->code == 'e' || f->code == 'f' || f->code == 'd') {
     if (!py_is_real(value) && !zx_equal(zxv_typeof(value), "bigint")) {
+      if (assignment) {
+        invalid_assignment(f->code, 1);
+      }
       fail("required argument is not a float");
     }
     double number;
@@ -285,18 +307,21 @@ static void pack_one(const Format *f, Value value, uint8_t *out) {
     } else {
       number = zx_number(value);
     }
-    /* Finite values from the midpoint above the largest value round to infinity.
-     * Python reports them instead. */
+    /* struct rejects overflow in binary16 and binary32. A view permits
+     * binary32 rounding to infinity but rejects binary16 overflow. */
     if (isfinite(number) &&
         ((f->code == 'e' && fabs(number) >= 65520.0) ||
-         (f->code == 'f' && fabs(number) >= 3.4028235677973366e38))) {
+         (!assignment && f->code == 'f' && fabs(number) >= 3.4028235677973366e38))) {
+      if (assignment) {
+        invalid_assignment(f->code, 0);
+      }
       py_throw("OverflowError", f->code == 'e'
                                     ? "float too large to pack with e format"
                                     : "float too large to pack with f format");
     }
     ziran_pack_float_ordered(out, number, (int)f->size, f->big);
   } else {
-    write_u64(out, integer_bits(value, f), f->size, f->big);
+    write_u64(out, integer_bits(value, f, assignment), f->size, f->big);
   }
 }
 
@@ -319,7 +344,7 @@ static uint8_t *pack_record(const char *text, Value args, size_t first, size_t *
       continue;
     }
     for (size_t i = 0; i < f.count; i++) {
-      pack_one(&f, zx_get(args, first++), out + f.offset + i * f.size);
+      pack_one(&f, zx_get(args, first++), out + f.offset + i * f.size, 0);
     }
   }
   return out;
@@ -452,24 +477,31 @@ static Value py_unpack_from(Value ctx, Value args) {
 }
 
 static Value py_pack_into(Value ctx, Value args) {
-  (void)ctx;
   char *fmt = format_text(zx_get(args, 0));
   Value target = zx_get(args, 1);
-  int view = zx_truth(zx_get(target, "$buffer"));
-  if (view && zx_number(zx_get(target, "$stride")) != 1) {
-    py_throw("BufferError", "expected a contiguous buffer");
+  int buffer = !py_absent(target) && zx_truth(zx_get(target, "$buffer"));
+  int view = buffer && zx_truth(zx_get(target, "$view"));
+  /* Python bytes are immutable. Other frontends also expose mutable typed
+   * byte arrays directly, without a Python owner or a Python binding. */
+  if ((!buffer && !py_absent(py_numeric_factory(ctx))) ||
+      (view && (zx_truth(zx_get(target, "$released")) ||
+                zx_truth(zx_get(target, "$readonly")) ||
+                !zx_truth(zx_get(target, "c_contiguous"))))) {
+    free(fmt);
+    py_throw_val("TypeError",
+                 zx_join("argument must be read-write bytes-like object, not ",
+                         py_absent(target) ? zx("None") : py_type_name(target)));
   }
-  size_t length = view ? (size_t)zx_number(zx_method(target, "__len__"))
-                       : (size_t)zx_length(target);
+  /* Buffer offsets are bytes even for multidimensional and typed views. */
+  size_t length =
+      buffer ? (size_t)zx_number(zx_get(target, "$count")) : (size_t)zx_length(target);
+  size_t start = buffer ? (size_t)zx_number(zx_get(target, "$start")) : 0;
+  Value storage = buffer ? zx_get(target, "$data") : target;
   size_t size;
   uint8_t *data = pack_record(fmt, args, 3, &size);
   size_t offset = buffer_offset(zx_get(args, 2), length, size, "pack_into");
   for (size_t i = 0; i < size; i++) {
-    if (view) {
-      zx_method(target, "__setitem__", offset + i, data[i]);
-    } else {
-      zx_set(target, offset + i, data[i]);
-    }
+    zx_set(storage, start + offset + i, data[i]);
   }
   free(fmt);
   free(data);
@@ -515,7 +547,7 @@ static Value struct_obj_unpack(Value self, Value args) {
 }
 
 static Value struct_obj_pack_into(Value self, Value args) {
-  return py_pack_into(zx_undefined(), prepend_format(self, args));
+  return py_pack_into(self, prepend_format(self, args));
 }
 
 static Value struct_obj_unpack_from(Value self, Value args) {
@@ -529,6 +561,52 @@ static Value struct_obj_iter_unpack(Value self, Value args) {
 static Value struct_obj_text(Value self, Value args) {
   (void)args;
   return zx_join("Struct('", zx_get(self, "format"), "')");
+}
+
+/* A view binds these two private operations to an already validated native
+ * scalar format. No record allocation, format walk or whole-buffer copy is
+ * needed to read or update an element. */
+static Format scalar_format(Value self) {
+  Format f = format_start("");
+  f.code = (char)zx_number(zx_get(self, "$code"));
+  f.size = (size_t)zx_number(zx_get(self, "size"));
+  return f;
+}
+
+static Value read_scalar(Value self, Value args) {
+  Format f = scalar_format(self);
+  Value data = zx_get(args, 0);
+  size_t offset = (size_t)zx_number(zx_get(args, 1));
+  uint8_t bytes[8];
+  for (size_t i = 0; i < f.size; i++) {
+    bytes[i] = (uint8_t)zx_number(zx_get(data, offset + i));
+  }
+  return unpack_one(self, &f, bytes);
+}
+
+static Value write_scalar(Value self, Value args) {
+  Format f = scalar_format(self);
+  uint8_t bytes[8];
+  pack_one(&f, zx_get(args, 0), bytes, 1);
+  return py_make_bytes(bytes, f.size);
+}
+
+static Value scalar_codec(Value ctx, Value args) {
+  Value fmt = zx_get(args, 0);
+  int n = zx_length(fmt);
+  int c = n ? (int)zxv_char_code(fmt, n - 1) : 0;
+  if ((n != 1 && !(n == 2 && zxv_char_code(fmt, 0) == '@')) || c <= 0 || c >= 128 ||
+      !strchr("bBc?hHiIlLqQnNPefd", c)) {
+    py_throw("ValueError", "memoryview: destination format must be a native single "
+                           "character format prefixed with an optional '@'");
+  }
+  Value obj = py_numeric_context(py_numeric_factory(ctx), py_numeric_payload(ctx));
+  zx_set(obj, "format", fmt);
+  zx_set(obj, "$code", c);
+  zx_set(obj, "size", item_size((char)c, 1));
+  zx_set(obj, "read", zxv_bind(read_scalar, obj));
+  zx_set(obj, "pack", zxv_bind(write_scalar, obj));
+  return obj;
 }
 
 static Value struct_ctor(Value ctx, Value args) {
@@ -549,8 +627,9 @@ static Value struct_ctor(Value ctx, Value args) {
 static Value python_numeric(Value unused, Value args) {
   (void)unused;
   Value ctx = py_numeric_context(zx_get(args, 0), zx_get(args, 1));
-  return zx_props("unpack", zxv_bind(py_unpack, ctx), "unpack_from",
-                  zxv_bind(py_unpack_from, ctx), "iter_unpack",
+  return zx_props("$scalar", zxv_bind(scalar_codec, ctx), "pack_into",
+                  zxv_bind(py_pack_into, ctx), "unpack", zxv_bind(py_unpack, ctx),
+                  "unpack_from", zxv_bind(py_unpack_from, ctx), "iter_unpack",
                   zxv_bind(py_iter_unpack, ctx), "Struct", zxv_bind(struct_ctor, ctx));
 }
 
