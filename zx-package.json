@@ -5,7 +5,7 @@
   "description": "Python interfaces for struct.",
   "dependencies": {
     "ziran/bytes": "c4f58ca2c8ae17dc8f2f0b802d8868a25685c79c",
-    "ziran/python": "222fc928083fb594919ace6e606a285b1e43554d"
+    "ziran/python": "34ebbc232f940a3cc12afe8c6b7706bba4e49d5d"
   },
   "entries": {
     "struct": {
