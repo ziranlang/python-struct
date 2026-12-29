@@ -4,8 +4,8 @@
   "license": "BSD-3-Clause",
   "description": "Python interfaces for struct.",
   "dependencies": {
-    "ziran/bytes": "c4f58ca2c8ae17dc8f2f0b802d8868a25685c79c",
-    "ziran/python": "04f4c97cb4018ead894edbb4d3d7828e5b7001fd"
+    "ziran/bytes": "6ebcb932c40e84bbbb3b9e5648373d6ceb7420e8",
+    "ziran/python": "88f7265a2cad30db68c2bf5d36704449aba4e3ff"
   },
   "entries": {
     "struct": {
