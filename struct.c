@@ -562,16 +562,38 @@ static Value py_pack(Value ctx, Value args) {
   (void)ctx;
   Value format = zx_get(args, 0);
   Format field = {0};
-  if (zx_length(args) == 2 && scalar_field(format, &field)) {
+  /* A scalar descriptor contains only the layout and an empty suffix.
+   * Snapshot it before invoking any user conversion, which may pack another
+   * format recursively. Never retain a caller's mutable byte buffer. */
+  static Value last_format;
+  static Format cached;
+  int scalar = 0;
+  if (zx_length(args) == 2 && zxv_is_string(format)) {
+    if (zxv_same(last_format, format)) {
+      field = cached;
+      scalar = 1;
+    } else if (scalar_field(format, &field)) {
+      cached = field;
+      last_format = format;
+      scalar = 1;
+    }
+  }
+  if (scalar) {
     Value value = zx_get(args, 1);
     uint32_t bits;
-    if (field.size == 4 && field.code != 'f' && small_bits(&field, value, &bits)) {
-      Value out = zxv_new_bytes(zx(4));
-      size_t low = field.big ? 3 : 0;
+    if ((field.code == 'b' || field.code == 'B' || field.code == 'h' ||
+         field.code == 'H' || (field.size == 4 && field.code != 'f')) &&
+        small_bits(&field, value, &bits)) {
+      Value out = zxv_new_bytes(zx(field.size));
+      size_t low = field.big ? field.size - 1 : 0;
       zx_set(out, low, bits & 255);
-      zx_set(out, low ^ 1, (bits >> 8) & 255);
-      zx_set(out, low ^ 2, (bits >> 16) & 255);
-      zx_set(out, low ^ 3, (bits >> 24) & 255);
+      if (field.size >= 2) {
+        zx_set(out, low ^ 1, (bits >> 8) & 255);
+      }
+      if (field.size == 4) {
+        zx_set(out, low ^ 2, (bits >> 16) & 255);
+        zx_set(out, low ^ 3, (bits >> 24) & 255);
+      }
       return out;
     }
     uint8_t bytes[8];
