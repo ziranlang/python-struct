@@ -414,6 +414,20 @@ static Value unpack_record(Value context, const char *text, const uint8_t *data)
     } else if (f.code == 'p') {
       size_t room = f.count ? f.count - 1 : 0, length = f.count ? from[0] : 0;
       zxv_append(out, py_make_bytes(from + 1, length < room ? length : room));
+    } else if (f.size == 4 && f.code != 'f') {
+      /* All 32-bit integers fit exactly in a ZX number. Read even unaligned
+       * records bytewise and choose the byte order once per run. */
+      int sign = f.code == 'i' || f.code == 'l';
+      size_t high = f.big ? 0 : 3, low = 3 - high;
+      for (size_t i = 0; i < f.count; i++) {
+        const uint8_t *p = from + i * f.stride;
+        double top = p[high];
+        if (sign && top >= 128) {
+          top -= 256;
+        }
+        zxv_append(
+            out, zx(top * 16777216 + p[high ^ 1] * 65536 + p[low ^ 1] * 256 + p[low]));
+      }
     } else if (f.code != 'x') {
       for (size_t i = 0; i < f.count; i++) {
         zxv_append(out, unpack_one(context, &f, from + i * f.stride));
