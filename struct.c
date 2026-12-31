@@ -456,33 +456,57 @@ static Value unpack_one(Value context, const Format *f, const uint8_t *from) {
   return integer_value(context, read_u64(from, f->size, f->big), f);
 }
 
-static Value unpack_record(Value context, Format f, const uint8_t *data) {
+/* Take a snapshot of a bytes field, even for a mutable exporter. */
+static Value field_bytes(Value data, size_t start, size_t count) {
+  if (zxv_is_array(data)) {
+    return zxv_new_bytes(zxv_range(data, start, count));
+  }
+  return zx_method(data, "slice", start, start + count);
+}
+
+static Value unpack_scalar(Value context, const Format *f, Value data, size_t offset) {
+  uint8_t bytes[8];
+  for (size_t i = 0; i < f->size; i++) {
+    bytes[i] = (uint8_t)zx_number(zx_get(data, offset + i));
+  }
+  return unpack_one(context, f, bytes);
+}
+
+/* Offsets refer to the validated byte range in the exporter. Padding need
+ * never be copied, and only the scalar codecs need temporary storage. */
+static Value unpack_record(Value context, Format f, Value data, size_t start) {
   Value out = zx_array();
   for (; f.code; format_next(&f)) {
-    const uint8_t *from = data + f.offset;
+    size_t from = start + f.offset;
     if (f.code == 's') {
-      zxv_append(out, py_make_bytes(from, f.count));
+      zxv_append(out, field_bytes(data, from, f.count));
     } else if (f.code == 'p') {
-      size_t room = f.count ? f.count - 1 : 0, length = f.count ? from[0] : 0;
-      zxv_append(out, py_make_bytes(from + 1, length < room ? length : room));
+      size_t head = f.count != 0, room = f.count - head;
+      size_t length = head ? (size_t)zx_number(zx_get(data, from)) : 0;
+      zxv_append(out, field_bytes(data, from + head, length < room ? length : room));
     } else if (f.size == 4 && f.code != 'f') {
       /* All 32-bit integers fit exactly in a ZX number. Read even unaligned
        * records bytewise and choose the byte order once per run. */
       int sign = f.code == 'i' || f.code == 'l';
       size_t high = f.big ? 0 : 3, low = 3 - high;
       for (size_t i = 0; i < f.count; i++) {
-        const uint8_t *p = from + i * f.stride;
-        double top = p[high];
+        size_t p = from + i * f.stride;
+        double top = zx_number(zx_get(data, p + high));
         if (sign && top >= 128) {
           top -= 256;
         }
-        zxv_append(
-            out, zx(top * 16777216 + p[high ^ 1] * 65536 + p[low ^ 1] * 256 + p[low]));
+        zxv_append(out,
+                   zx(top * 16777216 + zx_number(zx_get(data, p + (high ^ 1))) * 65536 +
+                      zx_number(zx_get(data, p + (low ^ 1))) * 256 +
+                      zx_number(zx_get(data, p + low))));
       }
     } else if (f.code != 'x') {
       for (size_t i = 0; i < f.count; i++) {
-        zxv_append(out, unpack_one(context, &f, from + i * f.stride));
+        zxv_append(out, unpack_scalar(context, &f, data, from + i * f.stride));
       }
+    }
+    if (!*f.at) {
+      break;
     }
   }
   return py_tuple_from_array(out);
@@ -515,10 +539,12 @@ static int scalar_field(Value format, Format *field) {
   if (code >= 128 || code == 'x' || code == 's' || code == 'p') {
     return 0;
   }
+  field->at = "";
+  field->count = 1;
   field->code = (char)code;
   field->native = order == '@';
   field->big = order == '>' || order == '!';
-  field->size = item_size(field->code, field->native);
+  field->stride = field->size = item_size(field->code, field->native);
   return field->size != 0;
 }
 
@@ -571,9 +597,10 @@ static size_t buffer_offset(Value v, size_t length, size_t size, const char *wha
 /* Offsets and sizes are bytes, even for a sliced, typed or multidimensional
  * view. Read only the requested record, without snapshotting the exporter. */
 static Value read_record(Value ctx, Value format, Value source, Value at, int exact) {
-  char *fmt = format_text(format);
-  Format initial;
-  size_t size = record_size(fmt, NULL, &initial), start = 0, length;
+  Format initial = {0};
+  char *fmt = scalar_field(format, &initial) ? NULL : format_text(format);
+  size_t size = fmt ? record_size(fmt, NULL, &initial) : initial.size;
+  size_t start = 0, length;
   Value storage = source;
   if (!py_absent(source) && zx_truth(zx_get(source, "$buffer"))) {
     if (zx_truth(zx_get(source, "$view"))) {
@@ -604,17 +631,8 @@ static Value read_record(Value ctx, Value format, Value source, Value at, int ex
   if (!exact) {
     start += buffer_offset(at, length, size, "unpack_from");
   }
-  uint8_t *data = malloc(size ? size : 1);
-  if (!data) {
-    free(fmt);
-    py_throw("MemoryError", "out of memory");
-  }
-  for (size_t i = 0; i < size; i++) {
-    data[i] = (uint8_t)zx_number(zx_get(storage, start + i));
-  }
-  Value out = unpack_record(ctx, initial, data);
+  Value out = unpack_record(ctx, initial, storage, start);
   free(fmt);
-  free(data);
   return out;
 }
 
@@ -666,10 +684,14 @@ static Value py_iter_unpack(Value ctx, Value args) {
   char *fmt = format_text(zx_get(args, 0));
   Format initial;
   size_t size = record_size(fmt, NULL, &initial), length;
-  uint8_t *data = py_bytes_data(zx_get(args, 1), &length);
+  Value data = py_contiguous_bytes(zx_get(args, 1));
+  if (!py_is_bytes(data) && !zxv_is_array(data)) {
+    free(fmt);
+    py_throw("TypeError", "a bytes-like object is required");
+  }
+  length = (size_t)zx_length(data);
   if (!size || length % size) {
     free(fmt);
-    free(data);
     fail_with(size ? zx_join("iterative unpacking requires a buffer of a "
                              "multiple of ",
                              count_text((double)size), " bytes")
@@ -678,10 +700,9 @@ static Value py_iter_unpack(Value ctx, Value args) {
   }
   Value result = zx_array();
   for (size_t i = 0; i < length; i += size) {
-    zxv_append(result, unpack_record(ctx, initial, data + i));
+    zxv_append(result, unpack_record(ctx, initial, data, i));
   }
   free(fmt);
-  free(data);
   return result;
 }
 
@@ -732,11 +753,7 @@ static Value read_scalar(Value self, Value args) {
   Format f = scalar_format(self);
   Value data = zx_get(args, 0);
   size_t offset = (size_t)zx_number(zx_get(args, 1));
-  uint8_t bytes[8];
-  for (size_t i = 0; i < f.size; i++) {
-    bytes[i] = (uint8_t)zx_number(zx_get(data, offset + i));
-  }
-  return unpack_one(self, &f, bytes);
+  return unpack_scalar(self, &f, data, offset);
 }
 
 static Value write_scalar(Value self, Value args) {
