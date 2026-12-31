@@ -341,13 +341,13 @@ static void pack_text(const Format *f, Value value, uint8_t *out) {
 /* Only integer formats reach this helper. Keep index callbacks, floats and
  * out-of-range values on integer_bits for their precise diagnostics. */
 static int small_bits(const Format *f, Value value, uint32_t *bits) {
-  if (f->size > 4 || !zxv_is_number(value) || py_is_float(value)) {
+  if (f->size > 4 || !zxv_is_number(value)) {
     return 0;
   }
   double n = zxv_as_number(value);
   double span = f->size == 4 ? 4294967296.0 : f->size == 2 ? 65536.0 : 256.0;
   double low = is_signed(f->code) ? -span / 2 : 0;
-  if (n < low || n >= low + span) {
+  if (n < low || n >= low + span || PY_NUMBER_IS_FLOAT(n)) {
     return 0;
   }
   *bits = (uint32_t)(n < 0 ? n + span : n);
