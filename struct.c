@@ -418,22 +418,6 @@ static Value py_pack(Value ctx, Value args) {
   return out;
 }
 
-static Value py_unpack(Value ctx, Value args) {
-  char *fmt = format_text(zx_get(args, 0));
-  size_t size = record_size(fmt, NULL), length = 0;
-  uint8_t *data = py_bytes_data(zx_get(args, 1), &length);
-  if (length != size) {
-    free(data);
-    free(fmt);
-    fail_with(
-        zx_join("unpack requires a buffer of ", count_text((double)size), " bytes"));
-  }
-  Value out = unpack_record(ctx, fmt, data);
-  free(data);
-  free(fmt);
-  return out;
-}
-
 static size_t buffer_offset(Value v, size_t length, size_t size, const char *what) {
   double offset = py_absent(v) ? 0 : zx_number(v), given = offset;
   if (offset != floor(offset) || py_is_float(v)) {
@@ -462,18 +446,65 @@ static size_t buffer_offset(Value v, size_t length, size_t size, const char *wha
   return (size_t)offset;
 }
 
-static Value py_unpack_from(Value ctx, Value args) {
-  Value kw;
-  size_t n = py_split_args(args, &kw);
-  char *fmt = format_text(zx_get(args, 0));
-  size_t size = record_size(fmt, NULL), length;
-  uint8_t *data = py_bytes_data(py_require_arg(args, n, 1, kw, "buffer"), &length);
-  size_t offset = buffer_offset(py_arg(args, n, 2, kw, "offset", zx(0)), length, size,
-                                "unpack_from");
-  Value out = unpack_record(ctx, fmt, data + offset);
+/* Offsets and sizes are bytes, even for a sliced, typed or multidimensional
+ * view. Read only the requested record, without snapshotting the exporter. */
+static Value read_record(Value ctx, Value format, Value source, Value at, int exact) {
+  char *fmt = format_text(format);
+  size_t size = record_size(fmt, NULL), start = 0, length;
+  Value storage = source;
+  if (!py_absent(source) && zx_truth(zx_get(source, "$buffer"))) {
+    if (zx_truth(zx_get(source, "$view"))) {
+      if (zx_truth(zx_get(source, "$released"))) {
+        free(fmt);
+        py_throw("ValueError", "operation forbidden on released memoryview object");
+      }
+      if (!zx_truth(zx_get(source, "c_contiguous"))) {
+        free(fmt);
+        py_throw("BufferError", "memoryview: underlying buffer is not C-contiguous");
+      }
+    }
+    length = (size_t)zx_number(zx_get(source, "$count"));
+    start = (size_t)zx_number(zx_get(source, "$start"));
+    storage = zx_get(source, "$data");
+  } else if (py_is_bytes(source)) {
+    length = (size_t)zx_length(source);
+  } else {
+    free(fmt);
+    py_throw_val("TypeError", zx_join("a bytes-like object is required, not '",
+                                      py_type_name(source), "'"));
+  }
+  if (exact && length != size) {
+    free(fmt);
+    fail_with(
+        zx_join("unpack requires a buffer of ", count_text((double)size), " bytes"));
+  }
+  if (!exact) {
+    start += buffer_offset(at, length, size, "unpack_from");
+  }
+  uint8_t *data = malloc(size ? size : 1);
+  if (!data) {
+    free(fmt);
+    py_throw("MemoryError", "out of memory");
+  }
+  for (size_t i = 0; i < size; i++) {
+    data[i] = (uint8_t)zx_number(zx_get(storage, start + i));
+  }
+  Value out = unpack_record(ctx, fmt, data);
   free(fmt);
   free(data);
   return out;
+}
+
+static Value py_unpack(Value ctx, Value args) {
+  return read_record(ctx, zx_get(args, 0), zx_get(args, 1), zx(0), 1);
+}
+
+static Value py_unpack_from(Value ctx, Value args) {
+  Value kw;
+  size_t n = py_split_args(args, &kw);
+  Value source = py_require_arg(args, n, 1, kw, "buffer");
+  return read_record(ctx, zx_get(args, 0), source,
+                     py_arg(args, n, 2, kw, "offset", zx(0)), 0);
 }
 
 static Value py_pack_into(Value ctx, Value args) {
