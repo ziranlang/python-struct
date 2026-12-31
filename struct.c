@@ -171,12 +171,18 @@ static int is_text(char code) {
   return code == 's' || code == 'p';
 }
 
-/* The size of a record, and with ITEMS the number of its values. */
-static size_t record_size(const char *text, size_t *items) {
+/* Keep the first parsed field for the codec. Scalar records and homogeneous
+ * runs then require no second format scan, even across iter_unpack records. */
+static size_t record_size(const char *text, size_t *items, Format *initial) {
   Format f = format_start(text);
   size_t values = 0;
-  while (format_next(&f)) {
+  format_next(&f);
+  if (initial) {
+    *initial = f;
+  }
+  while (f.code) {
     values += f.code == 'x' ? 0 : is_text(f.code) ? 1 : f.count;
+    format_next(&f);
   }
   if (items) {
     *items = values;
@@ -394,14 +400,14 @@ static void pack_one(const Format *f, Value value, uint8_t *out, int assignment)
 /* The values of ARGS from FIRST on, as the bytes of one record. */
 static uint8_t *pack_record(const char *text, Value args, size_t first, size_t *size) {
   size_t items, given = (size_t)zx_length(args) - first;
-  *size = record_size(text, &items);
+  Format f;
+  *size = record_size(text, &items, &f);
   if (items != given) {
     fail_with(zx_join("pack expected ", count_text((double)items),
                       " items for packing (got ", count_text((double)given), ")"));
   }
   uint8_t *out = calloc(*size ? *size : 1, 1);
-  Format f = format_start(text);
-  while (format_next(&f)) {
+  for (; f.code; format_next(&f)) {
     if (f.code == 'x') {
       continue;
     }
@@ -448,10 +454,9 @@ static Value unpack_one(Value context, const Format *f, const uint8_t *from) {
   return integer_value(context, read_u64(from, f->size, f->big), f);
 }
 
-static Value unpack_record(Value context, const char *text, const uint8_t *data) {
+static Value unpack_record(Value context, Format f, const uint8_t *data) {
   Value out = zx_array();
-  Format f = format_start(text);
-  while (format_next(&f)) {
+  for (; f.code; format_next(&f)) {
     const uint8_t *from = data + f.offset;
     if (f.code == 's') {
       zxv_append(out, py_make_bytes(from, f.count));
@@ -484,7 +489,7 @@ static Value unpack_record(Value context, const char *text, const uint8_t *data)
 static Value py_calcsize(Value ctx, Value args) {
   (void)ctx;
   char *fmt = format_text(zx_get(args, 0));
-  size_t size = record_size(fmt, NULL);
+  size_t size = record_size(fmt, NULL, NULL);
   free(fmt);
   return zx((double)size);
 }
@@ -532,7 +537,8 @@ static size_t buffer_offset(Value v, size_t length, size_t size, const char *wha
  * view. Read only the requested record, without snapshotting the exporter. */
 static Value read_record(Value ctx, Value format, Value source, Value at, int exact) {
   char *fmt = format_text(format);
-  size_t size = record_size(fmt, NULL), start = 0, length;
+  Format initial;
+  size_t size = record_size(fmt, NULL, &initial), start = 0, length;
   Value storage = source;
   if (!py_absent(source) && zx_truth(zx_get(source, "$buffer"))) {
     if (zx_truth(zx_get(source, "$view"))) {
@@ -571,7 +577,7 @@ static Value read_record(Value ctx, Value format, Value source, Value at, int ex
   for (size_t i = 0; i < size; i++) {
     data[i] = (uint8_t)zx_number(zx_get(storage, start + i));
   }
-  Value out = unpack_record(ctx, fmt, data);
+  Value out = unpack_record(ctx, initial, data);
   free(fmt);
   free(data);
   return out;
@@ -623,7 +629,8 @@ static Value py_pack_into(Value ctx, Value args) {
 
 static Value py_iter_unpack(Value ctx, Value args) {
   char *fmt = format_text(zx_get(args, 0));
-  size_t size = record_size(fmt, NULL), length;
+  Format initial;
+  size_t size = record_size(fmt, NULL, &initial), length;
   uint8_t *data = py_bytes_data(zx_get(args, 1), &length);
   if (!size || length % size) {
     free(fmt);
@@ -636,7 +643,7 @@ static Value py_iter_unpack(Value ctx, Value args) {
   }
   Value result = zx_array();
   for (size_t i = 0; i < length; i += size) {
-    zxv_append(result, unpack_record(ctx, fmt, data + i));
+    zxv_append(result, unpack_record(ctx, initial, data + i));
   }
   free(fmt);
   free(data);
@@ -724,7 +731,7 @@ static Value scalar_codec(Value ctx, Value args) {
 
 static Value struct_ctor(Value ctx, Value args) {
   char *text = format_text(zx_get(args, 0));
-  Value fmt = zxv_string(text), size = zx((double)record_size(text, NULL));
+  Value fmt = zxv_string(text), size = zx((double)record_size(text, NULL, NULL));
   free(text);
   Value obj = zx_props("format", fmt, "size", size, "$float", py_numeric_factory(ctx),
                        "$value", py_numeric_payload(ctx));
