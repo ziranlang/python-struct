@@ -257,7 +257,8 @@ static uint64_t read_u64(const uint8_t *src, size_t nbytes, int big) {
 }
 
 static int is_signed(char code) {
-  return code && strchr("bhilqn", code) != NULL;
+  return code == 'b' || code == 'h' || code == 'i' || code == 'l' || code == 'q' ||
+         code == 'n';
 }
 
 /* memoryview assignment uses the same native codecs as struct, but reports
@@ -337,6 +338,22 @@ static void pack_text(const Format *f, Value value, uint8_t *out) {
   free(data);
 }
 
+/* Only integer formats reach this helper. Keep index callbacks, floats and
+ * out-of-range values on integer_bits for their precise diagnostics. */
+static int small_bits(const Format *f, Value value, uint32_t *bits) {
+  if (f->size > 4 || !zxv_is_number(value) || py_is_float(value)) {
+    return 0;
+  }
+  double n = zxv_as_number(value);
+  double span = f->size == 4 ? 4294967296.0 : f->size == 2 ? 65536.0 : 256.0;
+  double low = is_signed(f->code) ? -span / 2 : 0;
+  if (n < low || n >= low + span) {
+    return 0;
+  }
+  *bits = (uint32_t)(n < 0 ? n + span : n);
+  return 1;
+}
+
 static void pack_one(const Format *f, Value value, uint8_t *out, int assignment) {
   if (f->code == 'c') {
     size_t length = 0;
@@ -381,19 +398,12 @@ static void pack_one(const Format *f, Value value, uint8_t *out, int assignment)
     }
     ziran_pack_float_ordered(out, number, (int)f->size, f->big);
   } else {
-    /* Small integer fields need neither wide arithmetic nor conversion to
-     * decimal digits. Keep index objects and range errors on the shared path. */
-    if (f->size <= 4 && zxv_is_number(value) && !py_is_float(value)) {
-      double n = zxv_as_number(value);
-      double span = f->size == 4 ? 4294967296.0 : f->size == 2 ? 65536.0 : 256.0;
-      double low = is_signed(f->code) ? -span / 2 : 0;
-      if (n >= low && n < low + span) {
-        uint32_t bits = (uint32_t)(n < 0 ? n + span : n);
-        for (size_t i = 0; i < f->size; i++) {
-          out[f->big ? f->size - 1 - i : i] = (uint8_t)(bits >> (8 * i));
-        }
-        return;
+    uint32_t bits;
+    if (small_bits(f, value, &bits)) {
+      for (size_t i = 0; i < f->size; i++) {
+        out[f->big ? f->size - 1 - i : i] = (uint8_t)(bits >> (8 * i));
       }
+      return;
     }
     write_u64(out, integer_bits(value, f, assignment), f->size, f->big);
   }
@@ -553,8 +563,19 @@ static Value py_pack(Value ctx, Value args) {
   Value format = zx_get(args, 0);
   Format field = {0};
   if (zx_length(args) == 2 && scalar_field(format, &field)) {
+    Value value = zx_get(args, 1);
+    uint32_t bits;
+    if (field.size == 4 && field.code != 'f' && small_bits(&field, value, &bits)) {
+      Value out = zxv_new_bytes(zx(4));
+      size_t low = field.big ? 3 : 0;
+      zx_set(out, low, bits & 255);
+      zx_set(out, low ^ 1, (bits >> 8) & 255);
+      zx_set(out, low ^ 2, (bits >> 16) & 255);
+      zx_set(out, low ^ 3, (bits >> 24) & 255);
+      return out;
+    }
     uint8_t bytes[8];
-    pack_one(&field, zx_get(args, 1), bytes, 0);
+    pack_one(&field, value, bytes, 0);
     return py_make_bytes(bytes, field.size);
   }
   char *fmt = format_text(format);
