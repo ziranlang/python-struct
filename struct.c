@@ -64,7 +64,7 @@ typedef struct {
   const char *at;
   int big, native;
   char code;
-  size_t count, size, offset;
+  size_t count, size, offset, stride;
 } Format;
 
 static size_t item_size(char code, int native) {
@@ -102,7 +102,7 @@ static size_t item_size(char code, int native) {
 }
 
 static Format format_start(const char *text) {
-  Format f = {text, 0, 1, 0, 0, 0, 0};
+  Format f = {text, 0, 1, 0, 0, 0, 0, 0};
   if (*text && strchr("<>!=@", *text)) {
     f.at++;
     f.big = *text == '>' || *text == '!';
@@ -113,7 +113,9 @@ static Format format_start(const char *text) {
 
 /* Reads the next item. OFFSET becomes the place of its first byte. */
 static int format_next(Format *f) {
-  f->offset += f->code ? f->count * f->size : 0;
+  if (f->count) {
+    f->offset += (f->count - 1) * f->stride + f->size;
+  }
   while (*f->at == ' ' || (*f->at >= '\t' && *f->at <= '\r')) {
     f->at++;
   }
@@ -139,8 +141,28 @@ static int format_next(Format *f) {
   if (!f->size) {
     fail("bad char in struct format");
   }
+  f->stride = f->size;
   if (f->native) {
     f->offset += (f->size - f->offset % f->size) % f->size;
+  } else if (f->count == 1 && f->code != 'x' && f->code != 's' && f->code != 'p') {
+    /* Standard layouts have no implicit alignment. Group identical scalars
+     * separated by the same padding, leaving trailing padding for the next
+     * field. String counts describe one value and must stay separate. */
+    const char *next = f->at;
+    while (*next == 'x') {
+      next++;
+    }
+    if (*next == f->code) {
+      size_t gap = (size_t)(next - f->at);
+      f->stride += gap;
+      do {
+        f->count++;
+        f->at = ++next;
+        while (*next == 'x') {
+          next++;
+        }
+      } while (*next == f->code && (size_t)(next - f->at) == gap);
+    }
   }
   return 1;
 }
@@ -344,7 +366,7 @@ static uint8_t *pack_record(const char *text, Value args, size_t first, size_t *
       continue;
     }
     for (size_t i = 0; i < f.count; i++) {
-      pack_one(&f, zx_get(args, first++), out + f.offset + i * f.size, 0);
+      pack_one(&f, zx_get(args, first++), out + f.offset + i * f.stride, 0);
     }
   }
   return out;
@@ -357,12 +379,14 @@ static Value integer_value(Value context, uint64_t bits, const Format *f) {
     bits |= ~(uint64_t)0 << (f->size * 8);
   }
   uint64_t magnitude = negative ? 0 - bits : bits;
-  Value wide = py_numeric_payload(context);
-  if (magnitude > 9007199254740991ULL && zx_equal(zxv_typeof(wide), "function")) {
-    char digits[32];
-    snprintf(digits, sizeof digits, "%s%llu", negative ? "-" : "",
-             (unsigned long long)magnitude);
-    return zx_call(wide, digits);
+  if (magnitude > 9007199254740991ULL) {
+    Value wide = py_numeric_payload(context);
+    if (zx_equal(zxv_typeof(wide), "function")) {
+      char digits[32];
+      snprintf(digits, sizeof digits, "%s%llu", negative ? "-" : "",
+               (unsigned long long)magnitude);
+      return zx_call(wide, digits);
+    }
   }
   return zx(negative ? -(double)magnitude : (double)magnitude);
 }
@@ -392,7 +416,7 @@ static Value unpack_record(Value context, const char *text, const uint8_t *data)
       zxv_append(out, py_make_bytes(from + 1, length < room ? length : room));
     } else if (f.code != 'x') {
       for (size_t i = 0; i < f.count; i++) {
-        zxv_append(out, unpack_one(context, &f, from + i * f.size));
+        zxv_append(out, unpack_one(context, &f, from + i * f.stride));
       }
     }
   }
