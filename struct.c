@@ -301,11 +301,13 @@ static uint64_t integer_bits(Value value, const Format *f, int assignment) {
     over = fabs(number) >= 18446744073709551616.0;
     magnitude = over ? 0 : (uint64_t)fabs(number);
   }
-  uint64_t negative_limit =
-      is_signed(f->code) || (assignment && f->code == 'P') ? top / 2 + 1 : 0;
+  uint64_t negative_limit = is_signed(f->code) || f->code == 'P' ? top / 2 + 1 : 0;
   if (over || magnitude > (negative ? negative_limit : limit)) {
     if (assignment) {
       invalid_assignment(f->code, 0);
+    }
+    if (f->code == 'P') {
+      fail("int too large to convert");
     }
     char low[32] = "0", text[128];
     if (is_signed(f->code)) {
@@ -494,9 +496,42 @@ static Value py_calcsize(Value ctx, Value args) {
   return zx((double)size);
 }
 
+/* A single scalar has no leading alignment or padding. Parse it directly
+ * from a short text format without creating a C string or a heap record.
+ * Do not narrow non-ASCII units before normal format validation. */
+static int scalar_field(Value format, Format *field) {
+  if (!zxv_is_string(format)) {
+    return 0;
+  }
+  size_t length = (size_t)zx_length(format);
+  if (length != 1 && length != 2) {
+    return 0;
+  }
+  unsigned order = length == 2 ? (unsigned)zxv_char_code(format, 0) : '@';
+  if (order != '@' && order != '<' && order != '>' && order != '=' && order != '!') {
+    return 0;
+  }
+  unsigned code = (unsigned)zxv_char_code(format, length - 1);
+  if (code >= 128 || code == 'x' || code == 's' || code == 'p') {
+    return 0;
+  }
+  field->code = (char)code;
+  field->native = order == '@';
+  field->big = order == '>' || order == '!';
+  field->size = item_size(field->code, field->native);
+  return field->size != 0;
+}
+
 static Value py_pack(Value ctx, Value args) {
   (void)ctx;
-  char *fmt = format_text(zx_get(args, 0));
+  Value format = zx_get(args, 0);
+  Format field = {0};
+  if (zx_length(args) == 2 && scalar_field(format, &field)) {
+    uint8_t bytes[8];
+    pack_one(&field, zx_get(args, 1), bytes, 0);
+    return py_make_bytes(bytes, field.size);
+  }
+  char *fmt = format_text(format);
   size_t size;
   uint8_t *data = pack_record(fmt, args, 1, &size);
   Value out = py_make_bytes(data, size);
