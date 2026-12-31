@@ -373,6 +373,20 @@ static void pack_one(const Format *f, Value value, uint8_t *out, int assignment)
     }
     ziran_pack_float_ordered(out, number, (int)f->size, f->big);
   } else {
+    /* Small integer fields need neither wide arithmetic nor conversion to
+     * decimal digits. Keep index objects and range errors on the shared path. */
+    if (f->size <= 4 && zxv_is_number(value) && !py_is_float(value)) {
+      double n = zxv_as_number(value);
+      double span = f->size == 4 ? 4294967296.0 : f->size == 2 ? 65536.0 : 256.0;
+      double low = is_signed(f->code) ? -span / 2 : 0;
+      if (n >= low && n < low + span) {
+        uint32_t bits = (uint32_t)(n < 0 ? n + span : n);
+        for (size_t i = 0; i < f->size; i++) {
+          out[f->big ? f->size - 1 - i : i] = (uint8_t)(bits >> (8 * i));
+        }
+        return;
+      }
+    }
     write_u64(out, integer_bits(value, f, assignment), f->size, f->big);
   }
 }
