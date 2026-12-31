@@ -189,18 +189,48 @@ static Value count_text(double number) {
 }
 
 static char *format_text(Value value) {
+  size_t length;
+  char *text;
   if (zxv_is_string(value)) {
-    return py_cstr(value, NULL);
+    /* CPython converts str to ASCII before it checks the format for NULs.
+     * A non-ASCII run is reported in Python characters, not UTF-16 units. */
+    length = (size_t)zx_length(value);
+    text = malloc(length + 1);
+    if (!text) {
+      py_throw("MemoryError", "out of memory");
+    }
+    for (size_t i = 0; i < length; i++) {
+      unsigned unit = (unsigned)zxv_char_code(value, i);
+      if (unit >= 128) {
+        free(text);
+        size_t at = i, end = i;
+        while (at < length && py_string_point(value, &at) >= 128) {
+          end++;
+        }
+        Value types = zxv_import("ziran/python/exceptions.c", "types");
+        zxv_throw(zx_call(zx_get(types, "UnicodeEncodeError"), "ascii", value, i, end,
+                          "ordinal not in range(128)"));
+      }
+      text[i] = (char)unit;
+    }
+  } else {
+    if (!py_is_bytes(value)) {
+      py_throw_val("TypeError", zx_join("Struct() argument 1 must be a str or bytes "
+                                        "object, not ",
+                                        py_type_name(value)));
+    }
+    uint8_t *data = py_bytes_data(value, &length);
+    text = realloc(data, length + 1);
+    if (!text) {
+      free(data);
+      py_throw("MemoryError", "out of memory");
+    }
   }
-  if (!py_is_bytes(value)) {
-    py_throw_val("TypeError", zx_join("Struct() argument 1 must be a str or bytes "
-                                      "object, not ",
-                                      py_type_name(value)));
-  }
-  size_t length = 0;
-  uint8_t *data = py_bytes_data(value, &length);
-  char *text = realloc(data, length + 1);
   text[length] = 0;
+  if (strlen(text) != length) {
+    free(text);
+    fail("embedded null character");
+  }
   return text;
 }
 
